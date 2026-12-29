@@ -1,0 +1,498 @@
+'use strict';
+/**
+ * main.js - BMW X5 (G05) 2-Axle Air Suspension Monitor (Phase 1 — Strictly Read-Only).
+ *
+ * Uses kit/runtime/mgu.js + record.js + display.js (mgu-renderd 60 fps GPU path with
+ * automatic software PNG fallback) and native HMI Focusable=3 bar buttons.
+ *
+ * Tabs:
+ *   0: Ride Height  - G05 silhouette, 4-corner live mm + target delta, factory level L1..L5, status pills
+ *   1: Presets      - Target height preset scaffold, locked Arm/Disarm toggle, live safety interlocks
+ *   2: Diagnostics  - VDP & EHC reachability, UDS latency, active DTCs (0x19 02 0C), probe & JSON dump
+ */
+
+const mgu = require('./kit/mgu');
+const G = require('./kit/gauges');
+const Car = require('./kit/car');
+const { withAlpha } = require('./kit/canvas');
+const { statusInfo, hex } = require('./kit/diag');
+const C = require('./catalog_g05');
+const { AirSuspReader } = require('./reader');
+const { SafetyInterlock } = require('./interlock');
+
+const PAGES = ['Ride Height', 'Presets', 'Diagnostics'];
+const GREEN = '#2fd27a';
+const BLUE = '#81c4ff';
+const AMBER = '#ffb020';
+const RED = '#ef2b2d';
+
+const isNum = (v) => typeof v === 'number' && isFinite(v);
+const fmtMm = (v) => (isNum(v) ? v.toFixed(1) : '--');
+const fmtSigned = (v) => (isNum(v) ? (v >= 0 ? '+' : '') + v.toFixed(1) : '--');
+
+function ageText(ts) {
+    if (!ts) return 'never';
+    const s = Math.max(0, Math.round((Date.now() - ts) / 1000));
+    if (s < 2) return 'just now';
+    if (s < 60) return s + 's ago';
+    return Math.floor(s / 60) + 'm ago';
+}
+
+mgu.run({
+    async start(ctx) {
+        const { ui, settings, log } = ctx;
+        const car = new Car(ctx, ['speed', 'condition']);
+        const reader = new AirSuspReader(ctx);
+        const interlock = new SafetyInterlock();
+
+        let page = 0;
+        let selectedPreset = 3; // Normal
+        let ex = 0;
+        let dumpStatus = '';
+
+        car.onSample((d, tMs) => {
+            if (isNum(d.speed)) {
+                interlock.updateSpeed(d.speed, d.demo, tMs);
+                reader.feedSpeed(d.speed);
+            }
+        });
+
+        // Native HMI bar button handlers (work when touch routing is off or standard layout)
+        ui.onClick('BTN_PAGE', () => {
+            page = (page + 1) % PAGES.length;
+        });
+
+        ui.onClick('BTN_SELECT', () => {
+            if (page === 0 && reader.isMock()) {
+                reader.mock.cycleSimLevel();
+            } else if (page === 1) {
+                selectedPreset = (selectedPreset + 1) % C.PRESETS.length;
+            } else if (page === 2 && reader.isMock()) {
+                reader.mock.toggleSampleDtc();
+            }
+        });
+
+        ui.onClick('BTN_ACTION', () => {
+            if (page === 1) {
+                interlock.requestArm();
+            } else if (page === 2) {
+                const res = reader.dumpSnapshot(interlock.evaluate(reader.ecuOnline(), {
+                    parkedOnly: settings.get('parkedOnly') !== false,
+                    heightLock: !!settings.get('heightLock'),
+                }));
+                dumpStatus = res.ok ? 'Saved airsusp-snapshot.json' : ('Dump failed: ' + res.error);
+            } else if (page === 0) {
+                reader.runProbe().catch((e) => log.warn('probe: ' + e));
+            }
+        });
+
+        ctx.onTab((i) => { page = i; });
+        ['BTN_SELECT', 'BTN_ACTION'].forEach((b) => ctx.hideButton(b));
+
+        ui.onVisible((name, on) => {
+            if (name === 'MAIN') reader.setVisible(on);
+        });
+        reader.setVisible(ui.isVisible('MAIN'));
+        reader.init().catch((e) => log.warn('airsusp diag init: ' + e));
+
+        /* ---------- Drawing Helpers ---------- */
+
+        function drawCornerCard(cv, t, x, y, w, h, label, offsetMm, targetOffsetMm, wheelSide) {
+            const absMm = isNum(offsetMm) ? C.NOMINAL_BASE_MM + offsetMm : null;
+            const deltaMm = isNum(offsetMm) ? offsetMm - targetOffsetMm : null;
+            const smOffset = G.smooth('corner:' + label, isNum(offsetMm) ? offsetMm : 0, 12);
+            const deltaCol = !isNum(deltaMm) ? t.dim : Math.abs(deltaMm) <= 3 ? GREEN : Math.abs(deltaMm) <= 10 ? AMBER : RED;
+
+            cv.roundRect(x, y, w, h, 10, withAlpha(t.panelTop, 0.92));
+            cv.strokeRoundRect(x, y, w, h, 10, 1.5, withAlpha(t.panelEdge, 0.95));
+
+            // Corner title + delta from target (pure ASCII so BMW Latin font never shows '?')
+            const textX = wheelSide === 'right' ? x + 36 : x + 16;
+            cv.text(label, textX, y + 32, 24, BLUE, { font: 'bold' });
+            cv.text(isNum(deltaMm) ? 'DEV ' + fmtSigned(deltaMm) + ' mm' : 'DEV --', x + w - 16, y + 32, 19, deltaCol, { align: 'right', font: 'bold' });
+
+            // Main ride height readout (mm)
+            cv.text(fmtMm(absMm), textX, y + 92, 46, t.text, { font: 'num' });
+            cv.text('mm', textX + cv.textWidth(fmtMm(absMm), 46, { font: 'num' }) + 8, y + 90, 20, t.dim);
+
+            // Offset from nominal Normal (0 mm)
+            cv.text('Offset ' + fmtSigned(offsetMm) + ' mm', textX, y + 126, 18, t.dim);
+
+            // Vertical travel indicator bar (-65 .. +65 mm, with factory +/-40 mm ticks)
+            const bx = wheelSide === 'left' ? x + w - 22 : x + 10;
+            const by = y + 48;
+            const bh = h - 62;
+            const bw = 10;
+            cv.roundRect(bx, by, bw, bh, 5, t.track);
+            // Center tick (0 mm) and factory limit ticks (+40 / -40 mm)
+            cv.fillRect(bx - 2, by + bh / 2 - 1, bw + 4, 2, withAlpha(t.text, 0.35));
+            const limTop = by + bh * (1 - (40 + 65) / 130);
+            const limBot = by + bh * (1 - (-40 + 65) / 130);
+            cv.fillRect(bx - 2, limTop, bw + 4, 1.5, withAlpha(AMBER, 0.55));
+            cv.fillRect(bx - 2, limBot, bw + 4, 1.5, withAlpha(AMBER, 0.55));
+            const norm = G.clamp((smOffset + 65) / 130, 0, 1);
+            const markerY = by + bh * (1 - norm);
+            const fillTop = Math.min(markerY, by + bh / 2);
+            const fillH = Math.max(4, Math.abs(markerY - (by + bh / 2)));
+            const barCol = Math.abs(smOffset) > 42 ? AMBER : BLUE;
+            cv.roundRect(bx, fillTop, bw, fillH, 4, barCol);
+            cv.circle(bx + bw / 2, markerY, 5, t.text);
+        }
+
+        function drawG05Silhouette(cv, t, cx, cy, corners, targetOffset) {
+            // Clean top-down BMW X5 (G05) chassis silhouette centered at (cx, cy)
+            const bw = 156, bh = 316;
+            const x0 = cx - bw / 2, y0 = cy - bh / 2;
+
+            // Subtle underglow / shadow
+            cv.roundRect(x0 - 8, y0 - 8, bw + 16, bh + 16, 42, withAlpha(BLUE, 0.08));
+
+            // 4 wheels protruding slightly from fenders
+            const wheels = [
+                { k: 'fl', x: x0 - 12, y: y0 + 44, w: 18, h: 64 },
+                { k: 'fr', x: x0 + bw - 6, y: y0 + 44, w: 18, h: 64 },
+                { k: 'rl', x: x0 - 12, y: y0 + bh - 108, w: 18, h: 64 },
+                { k: 'rr', x: x0 + bw - 6, y: y0 + bh - 108, w: 18, h: 64 },
+            ];
+            wheels.forEach((wh) => {
+                const v = corners[wh.k];
+                const d = isNum(v) ? Math.abs(v - targetOffset) : 99;
+                const col = !isNum(v) ? t.tick : d <= 3 ? GREEN : d <= 10 ? AMBER : RED;
+                cv.roundRect(wh.x, wh.y, wh.w, wh.h, 6, withAlpha(col, 0.35));
+                cv.strokeRoundRect(wh.x, wh.y, wh.w, wh.h, 6, 2, col);
+            });
+
+            // Main body shell
+            cv.card(x0, y0, bw, bh, 36, [[0, withAlpha(t.panelTop, 0.95)], [1, withAlpha(t.panelBottom, 0.95)]]);
+            cv.strokeRoundRect(x0, y0, bw, bh, 36, 2.5, withAlpha(t.text, 0.45));
+
+            // Front kidney grille accent
+            cv.roundRect(cx - 26, y0 + 4, 22, 7, 3, withAlpha(BLUE, 0.7));
+            cv.roundRect(cx + 4, y0 + 4, 22, 7, 3, withAlpha(BLUE, 0.7));
+
+            // Windshield & panoramic roof glasshouse
+            cv.roundRect(x0 + 22, y0 + 76, bw - 44, 166, 18, withAlpha('#000000', 0.42));
+            cv.strokeRoundRect(x0 + 22, y0 + 76, bw - 44, 166, 18, 1.5, withAlpha(t.text, 0.25));
+
+            // Center longitudinal axle line + front/rear axle bars
+            cv.line(cx, y0 + 76, cx, y0 + bh - 76, 1.5, withAlpha(BLUE, 0.35));
+            cv.line(x0 + 6, y0 + 76, x0 + bw - 6, y0 + 76, 2, withAlpha(BLUE, 0.5));
+            cv.line(x0 + 6, y0 + bh - 76, x0 + bw - 6, y0 + bh - 76, 2, withAlpha(BLUE, 0.5));
+
+            // Center model label
+            cv.text('G05 X5', cx, cy - 6, 20, t.text, { align: 'center', font: 'bold' });
+            cv.text('2-AXLE AIR', cx, cy + 18, 15, t.dim, { align: 'center' });
+        }
+
+        function drawStatusPill(cv, t, x, y, text, color) {
+            const w = Math.max(90, cv.textWidth(text, 17, { font: 'bold' }) + 26);
+            cv.roundRect(x, y, w, 30, 15, withAlpha(color, 0.18));
+            cv.strokeRoundRect(x, y, w, 30, 15, 1.5, withAlpha(color, 0.85));
+            cv.text(text, x + w / 2, y + 21, 17, color, { align: 'center', font: 'bold' });
+            return w;
+        }
+
+        /* ---------- Tab 1: Ride Height (Main) ---------- */
+        function drawRideHeight(cv, t, il) {
+            const lv = C.levelById(reader.live.activeLevel);
+            const tgt = C.levelById(reader.live.targetLevel);
+            const corners = reader.live.corners;
+
+            G.panel(cv, t, 24, 44, 1020, 468, '4-Corner Ride Height (VDP)');
+
+            // Status pills along top-right of main panel
+            const modeText = reader.isMock() ? 'SIM' : (reader.ecuOnline() ? 'LIVE' : 'OFFLINE');
+            const modeCol = reader.isMock() ? AMBER : (reader.ecuOnline() ? GREEN : RED);
+            let px = 1024;
+            const pills = [
+                { text: 'DISARMED', color: t.dim },
+                { text: modeText, color: modeCol },
+                { text: 'READ-ONLY', color: BLUE },
+            ];
+            pills.forEach((p) => {
+                const pw = Math.max(92, cv.textWidth(p.text, 17, { font: 'bold' }) + 26);
+                px -= pw;
+                drawStatusPill(cv, t, px, 56, p.text, p.color);
+                px -= 10;
+            });
+
+            const midY = 292 + ex / 2;
+            drawG05Silhouette(cv, t, 534, midY, corners, tgt.offsetMm);
+
+            // 4 corner cards flanking the silhouette
+            const cw = 326, ch = 152;
+            const topY = 114 + ex * 0.15;
+            const botY = 324 + ex * 0.65;
+            drawCornerCard(cv, t, 46, topY, cw, ch, 'FL  Front Left', corners.fl, tgt.offsetMm, 'left');
+            drawCornerCard(cv, t, 696, topY, cw, ch, 'FR  Front Right', corners.fr, tgt.offsetMm, 'right');
+            drawCornerCard(cv, t, 46, botY, cw, ch, 'RL  Rear Left', corners.rl, tgt.offsetMm, 'left');
+            drawCornerCard(cv, t, 696, botY, cw, ch, 'RR  Rear Right', corners.rr, tgt.offsetMm, 'right');
+
+            // Right panel: Active Factory & Extended Levels (L6 .. L0)
+            G.panel(cv, t, 1064, 44, 512, 468, 'Ride Height Level (EHC)');
+
+            // 7 levels stacked L6 Max Lift (top) -> L0 Ultra Low (bottom)
+            const levelsDesc = C.LEVELS.slice().reverse();
+            levelsDesc.forEach((item, idx) => {
+                const ly = 96 + idx * 38;
+                const isActive = item.id === lv.id;
+                const isTarget = item.id === tgt.id && reader.live.leveling;
+                const accent = item.extended ? AMBER : BLUE;
+                const bgCol = isActive ? withAlpha(accent, 0.22) : isTarget ? withAlpha(AMBER, 0.16) : withAlpha('#ffffff', 0.03);
+                const edgeCol = isActive ? accent : isTarget ? AMBER : item.extended ? withAlpha(AMBER, 0.28) : withAlpha('#ffffff', 0.08);
+                cv.roundRect(1084, ly, 472, 33, 7, bgCol);
+                cv.strokeRoundRect(1084, ly, 472, 33, 7, isActive || isTarget ? 1.5 : 1, edgeCol);
+                cv.text(item.code + '  ' + item.name, 1100, ly + 23, 20, isActive ? t.text : (item.extended ? withAlpha(AMBER, 0.85) : t.dim), { font: isActive ? 'bold' : 'label' });
+                if (isActive && il.heightLock) {
+                    cv.text('LOCKED', 1434, ly + 22, 14, AMBER, { align: 'right', font: 'bold' });
+                } else if (item.extended) {
+                    cv.text('EXT', 1434, ly + 22, 14, AMBER, { align: 'right', font: 'bold' });
+                } else if (isTarget) {
+                    cv.text('LEVELING', 1434, ly + 22, 14, AMBER, { align: 'right', font: 'bold' });
+                }
+                const offStr = (item.offsetMm > 0 ? '+' : '') + item.offsetMm + ' mm';
+                cv.text(offStr, 1540, ly + 23, 19, isActive ? accent : t.dim, { align: 'right', font: 'num' });
+                if (cv.own && reader.isMock()) {
+                    cv.target(1084, ly, 472, 33, () => { reader.mock.setSimLevel(item.id); }, 'lvl:' + item.id, 7);
+                }
+            });
+
+            // Bottom telemetry summary
+            const ty = 374;
+            cv.fillRect(1084, ty - 12, 472, 1, withAlpha(t.text, 0.14));
+            const rows = [
+                ['Reservoir pressure', isNum(reader.live.pressureBar) ? reader.live.pressureBar.toFixed(1) + ' bar' : '--'],
+                ['Compressor temp', isNum(reader.live.compTempC) ? Math.round(reader.live.compTempC) + ' °C' : '--'],
+                ['Vehicle speed', isNum(il.speedKmh) ? il.speedKmh.toFixed(1) + ' km/h' : '--'],
+            ];
+            rows.forEach((r, i) => {
+                const ry = ty + 18 + i * 32;
+                cv.text(r[0], 1088, ry, 20, t.dim);
+                cv.text(r[1], 1550, ry, 22, t.text, { align: 'right', font: 'num' });
+            });
+
+            // Bottom quick controls: Height Lock toggle (all modes) + Sim Level + (Mock mode)
+            if (cv.own) {
+                const lockLabel = il.heightLock ? 'Unlock Height' : 'Lock Height';
+                G.button(cv, t, 1084, 464 + ex, 226, 38, lockLabel, () => {
+                    settings.set('heightLock', !settings.get('heightLock'));
+                }, { key: 'lockHeight', color: il.heightLock ? AMBER : null, primary: il.heightLock });
+                if (reader.isMock()) {
+                    G.button(cv, t, 1326, 464 + ex, 230, 38, 'Sim Level +', () => { reader.mock.cycleSimLevel(); }, { key: 'simLvl' });
+                } else {
+                    G.button(cv, t, 1326, 464 + ex, 230, 38, 'Probe DIDs', () => { reader.runProbe(); }, { key: 'probeMain', busy: reader.probing });
+                }
+            }
+        }
+
+        /* ---------- Tab 2: Presets (Phase 1 Scaffold Only) ---------- */
+        function drawPresets(cv, t, il) {
+            G.panel(cv, t, 24, 44, 980, 468, 'Height Presets (Phase 1 Scaffold)');
+            cv.text('Preview only — actuation disabled in Phase 1', 984, 86, 19, AMBER, { align: 'right' });
+
+            const cols = 2, cw = 458, ch = 78, gapX = 24, gapY = 12;
+            C.PRESETS.forEach((p, idx) => {
+                const col = idx % cols, row = Math.floor(idx / cols);
+                const px = 44 + col * (cw + gapX);
+                const py = 102 + row * (ch + gapY);
+                const sel = idx === selectedPreset;
+                const accent = p.extended ? AMBER : BLUE;
+                cv.roundRect(px, py, cw, ch, 10, sel ? withAlpha(accent, 0.18) : withAlpha('#ffffff', 0.04));
+                cv.strokeRoundRect(px, py, cw, ch, 10, sel ? 2 : 1, sel ? accent : p.extended ? withAlpha(AMBER, 0.35) : withAlpha('#ffffff', 0.14));
+                cv.text(p.label + (p.extended ? '  [EXT]' : ''), px + 18, py + 34, 23, sel ? t.text : (p.extended ? AMBER : t.dim), { font: 'bold' });
+                const off = (p.targetOffsetMm > 0 ? '+' : '') + p.targetOffsetMm + ' mm';
+                cv.text(off, px + cw - 18, py + 34, 23, sel ? accent : t.dim, { align: 'right', font: 'num' });
+                cv.text(p.desc, px + 18, py + 62, 17, t.dim);
+                if (cv.own) {
+                    cv.target(px, py, cw, ch, () => { selectedPreset = idx; }, 'preset:' + p.id, 10);
+                }
+            });
+
+            // Phase 1 read-only safety footer
+            const fy = 464 + ex;
+            cv.roundRect(44, fy - 4, 940, 38, 8, withAlpha(BLUE, 0.1));
+            cv.text('PHASE 1 READ-ONLY: No UDS 0x2F / 0x31 / 0x2E commands exist in this build. See SAFETY.md.', 514, fy + 22, 19, BLUE, { align: 'center' });
+
+            // Right panel: Arm / Disarm (Locked) + Real-Time Safety Interlocks
+            G.panel(cv, t, 1024, 44, 552, 468, 'Arm / Disarm & Safety Interlocks');
+
+            // Locked-out Arm/Disarm toggle
+            const lockBoxY = 108;
+            cv.roundRect(1044, lockBoxY, 512, 84, 10, withAlpha(RED, 0.1));
+            cv.strokeRoundRect(1044, lockBoxY, 512, 84, 1.5, withAlpha(RED, 0.55));
+            cv.text('CONTROL STATE: DISARMED', 1064, lockBoxY + 34, 23, RED, { font: 'bold' });
+            cv.text('Phase 1 hard lockout — arming disabled', 1064, lockBoxY + 64, 18, t.dim);
+            if (cv.own) {
+                G.button(cv, t, 1416, lockBoxY + 20, 124, 44, 'LOCKED', () => { interlock.requestArm(); }, { key: 'armLock', color: RED });
+            }
+
+            if (il.recentArmAttempt) {
+                cv.text(il.recentArmAttempt, 1300, lockBoxY + 108, 18, AMBER, { align: 'center' });
+            }
+
+            // Live interlock rows
+            const spdVal = isNum(il.speedKmh) ? il.speedKmh.toFixed(1) + ' km/h' : 'NO SIGNAL';
+            const lvNow = C.levelById(reader.live.activeLevel);
+            const checks = [
+                {
+                    label: 'Speed == 0 km/h',
+                    col: il.speedGateBypassed ? AMBER : (il.stationary ? GREEN : RED),
+                    val: il.speedGateBypassed ? ('BYPASSED (' + spdVal + ')') : spdVal,
+                },
+                {
+                    label: 'Armed == false',
+                    col: !il.armed ? GREEN : RED,
+                    val: 'DISARMED (LOCKED)',
+                },
+                {
+                    label: 'ECU Online',
+                    col: il.ecuOnline ? GREEN : RED,
+                    val: il.ecuOnline ? (reader.isMock() ? 'ONLINE (SIM)' : 'ONLINE') : 'OFFLINE',
+                },
+                {
+                    label: 'Height Lock (Hold)',
+                    col: il.heightLock ? AMBER : t.dim,
+                    val: il.heightLock ? ('LOCKED (' + lvNow.code + ')') : 'OFF (OEM AUTO)',
+                },
+            ];
+
+            checks.forEach((c, i) => {
+                const ry = 216 + i * 48;
+                cv.roundRect(1044, ry, 512, 40, 8, withAlpha('#ffffff', 0.03));
+                cv.circle(1066, ry + 20, 7, c.col);
+                cv.text(c.label, 1086, ry + 26, 20, t.text);
+                cv.text(c.val, 1540, ry + 26, 19, c.col, { align: 'right', font: 'bold' });
+            });
+
+            // Quick toggles on Presets tab for Parked-Only bypass & Height Lock (mirrors Settings)
+            if (cv.own) {
+                const by = 412;
+                G.button(cv, t, 1044, by, 248, 38, il.parkedOnly ? 'Parked Only: ON' : 'Parked Only: OFF', () => {
+                    settings.set('parkedOnly', !settings.get('parkedOnly'));
+                }, { key: 'toggleParked', color: il.parkedOnly ? null : AMBER, primary: !il.parkedOnly });
+                G.button(cv, t, 1308, by, 248, 38, il.heightLock ? 'Height Lock: ON' : 'Height Lock: OFF', () => {
+                    settings.set('heightLock', !settings.get('heightLock'));
+                }, { key: 'toggleLockP2', color: il.heightLock ? AMBER : null, primary: il.heightLock });
+            }
+
+            // Overall Phase 2 interlock readiness readout
+            const sumY = 464 + ex;
+            const readyCol = il.canArmInPhase2 ? (il.speedGateBypassed ? AMBER : GREEN) : AMBER;
+            cv.roundRect(1044, sumY - 4, 512, 38, 8, withAlpha(readyCol, 0.14));
+            const sumTxt = il.canArmInPhase2
+                ? (il.speedGateBypassed ? 'SPEED GATE BYPASSED (Phase 1 locked)' : 'Interlocks: PARKED & READY (Phase 1 locked)')
+                : ('Blocked: ' + il.blockReason);
+            cv.text(sumTxt, 1300, sumY + 22, 18, readyCol, { align: 'center', font: 'bold' });
+        }
+
+        /* ---------- Tab 3: Diagnostics & Raw Dump ---------- */
+        function drawDiagnostics(cv, t, il) {
+            // Top row: VDP & EHC Reachability cards
+            const ecuList = [reader.ecus.VDP, reader.ecus.EHC];
+            ecuList.forEach((e, idx) => {
+                const x = 24 + idx * 788;
+                const tag = e.verified ? '' : '  [UNVERIFIED]';
+                G.panel(cv, t, x, 44, 764, 150, e.key + '  (0x' + hex(e.address, 2) + ')' + tag);
+                const statusTxt = e.online ? (reader.isMock() ? 'ONLINE · SIM' : 'ONLINE') : 'OFFLINE';
+                drawStatusPill(cv, t, x + 590, 56, statusTxt, e.online ? GREEN : RED);
+
+                const latStr = isNum(e.lastLatencyMs) ? e.lastLatencyMs + ' ms' : '--';
+                cv.text('SGBD (F150): ' + (e.sgbd || '--'), x + 20, 128, 21, t.text);
+                cv.text('Latency: ' + latStr, x + 380, 128, 21, BLUE, { font: 'num' });
+                cv.text('DTCs: ' + e.dtcs.length, x + 744, 128, 21, e.dtcs.length ? AMBER : GREEN, { align: 'right', font: 'bold' });
+
+                cv.text('Last reply: ' + ageText(e.lastReplyAt), x + 20, 168, 19, t.dim);
+                cv.text(e.swVersion ? ('SW: ' + e.swVersion) : (e.lastError || 'Read-only 0x22 / 0x19'), x + 744, 168, 19, t.dim, { align: 'right' });
+            });
+
+            // Bottom-left: Active Suspension DTCs (0x19 02 0C)
+            G.panel(cv, t, 24, 212, 620, 300, 'Active Suspension DTCs (0x19 02 0C)');
+            const dtcs = reader.allDtcs();
+            if (!dtcs.length) {
+                cv.text('No active suspension DTCs', 334, 344 + ex / 2, 24, GREEN, { align: 'center' });
+                cv.text('Polled via UDS 19 02 0C (read-only)', 334, 380 + ex / 2, 18, t.dim, { align: 'center' });
+            } else {
+                dtcs.slice(0, 5).forEach((d, i) => {
+                    const y = 278 + i * 42;
+                    const info = statusInfo(d.status);
+                    const sc = info.sev === 'crit' ? RED : info.sev === 'warn' ? AMBER : t.dim;
+                    cv.text(d.ecu, 44, y, 20, BLUE, { font: 'bold' });
+                    cv.text('0x' + d.code, 118, y, 22, t.text, { font: 'num' });
+                    cv.text('0x' + hex(d.status, 2) + ' ' + info.label, 624, y, 19, sc, { align: 'right', font: 'bold' });
+                });
+            }
+            if (cv.own && reader.isMock()) {
+                G.button(cv, t, 44, 462 + ex, 210, 38, reader.mock.injectSampleDtc ? 'Clear Sim DTC' : 'Inject Sim DTC',
+                    () => { reader.mock.toggleSampleDtc(); reader.readDtcs('VDP'); reader.readDtcs('EHC'); }, { key: 'simDtc' });
+            }
+
+            // Bottom-right: Raw DID Responses & Snapshot Dump
+            G.panel(cv, t, 664, 212, 912, 300, 'Raw UDS Responses & Snapshot');
+            const keys = Object.keys(reader.records).slice(0, 5);
+            if (!keys.length) {
+                cv.text('No UDS responses recorded yet', 1120, 340 + ex / 2, 22, t.dim, { align: 'center' });
+            } else {
+                keys.forEach((k, i) => {
+                    const r = reader.records[k];
+                    const y = 274 + i * 36;
+                    const tag = r.verified ? '' : '*';
+                    cv.text(r.ecu + ' ' + r.did + tag, 684, y, 19, BLUE, { font: 'num' });
+                    const val = r.ok ? (r.summary || r.rawHex) : (r.error || 'ERR');
+                    const clipped = val.length > 42 ? val.slice(0, 39) + '...' : val;
+                    cv.text(clipped, 820, y, 18, r.ok ? t.text : AMBER);
+                    cv.text(isNum(r.latencyMs) ? r.latencyMs + 'ms' : '--', 1556, y, 18, t.dim, { align: 'right', font: 'num' });
+                });
+            }
+
+            // Bottom action buttons + dump status
+            const by = 462 + ex;
+            if (cv.own) {
+                G.button(cv, t, 684, by, 220, 38, reader.probing ? 'Probing...' : 'Run Read-Only Probe',
+                    () => { reader.runProbe(); }, { key: 'runProbe', busy: reader.probing });
+                G.button(cv, t, 918, by, 236, 38, 'Dump Snapshot JSON',
+                    () => {
+                        const res = reader.dumpSnapshot(il);
+                        dumpStatus = res.ok ? 'Saved data/airsusp-snapshot.json' : ('Error: ' + res.error);
+                    }, { key: 'dumpSnap', primary: true });
+            }
+            const note = dumpStatus || (reader.lastDumpAt ? 'Last dump: ' + ageText(reader.lastDumpAt) : '* = UNVERIFIED G05 DID');
+            cv.text(note, 1556, by + 26, 18, dumpStatus ? GREEN : t.dim, { align: 'right' });
+        }
+
+        /* ---------- Main 60 fps Render Loop ---------- */
+        ctx.loop('MAIN', 10, () => {
+            const t = ctx.theme();
+            const cv = ctx.canvas(1600, 520).clear(t.bg);
+            ex = G.pageBottom(cv) - G.BOTTOM;
+
+            // Keep interlock & mock speed/policy synchronized even when stationary in emulator Manual mode
+            const parkedOnly = settings.get('parkedOnly') !== false;
+            const heightLock = !!settings.get('heightLock');
+            reader.mock.setPolicy({ parkedOnly, heightLock });
+            const d = car.data();
+            if (isNum(d.speed) && (car.carPresent() || d.demo)) {
+                interlock.updateSpeed(d.speed, d.demo, Date.now());
+                reader.feedSpeed(d.speed);
+            }
+            const il = interlock.evaluate(reader.ecuOnline(), { parkedOnly, heightLock });
+
+            const modeBadge = reader.isMock()
+                ? { text: 'SIM', color: AMBER }
+                : (reader.ecuOnline() ? { text: 'LIVE', color: GREEN } : { text: 'OFFLINE', color: RED });
+
+            const badges = [
+                { text: 'READ-ONLY', color: BLUE },
+                modeBadge,
+            ];
+            if (heightLock) badges.push({ text: 'HOLD ' + C.levelById(reader.live.activeLevel).code, color: AMBER });
+            badges.push({ text: 'DISARMED', color: t.dim });
+            G.frame(cv, t, PAGES, page, badges);
+
+            if (page === 0) drawRideHeight(cv, t, il);
+            else if (page === 1) drawPresets(cv, t, il);
+            else drawDiagnostics(cv, t, il);
+
+            return ui.image('MAIN_GFX', cv);
+        });
+    },
+});

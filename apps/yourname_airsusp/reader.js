@@ -1,0 +1,313 @@
+'use strict';
+/**
+ * reader.js - Strictly read-only UDS reader for BMW G05 VDP & EHC air suspension.
+ *
+ * HARD SAFETY BOUNDARY (Phase 1):
+ *   - Only UDS 0x22 (ReadDataByIdentifier) and 0x19 02 (ReadDTCInformation) are permitted.
+ *   - Any other service (0x10, 0x11, 0x14, 0x27, 0x2E, 0x2F, 0x31, etc.) throws immediately
+ *     before reaching the transport.
+ *   - Live TASU UDS is used on the car by default; MockUdsProvider is off by default on the car
+ *     and auto-enabled in the browser emulator (where `signals.hasNative()` is false) or when
+ *     explicitly toggled in Settings.
+ */
+
+const fs = require('fs');
+const path = require('path');
+const { Diag, parseDtcReply, hex, NRC } = require('./kit/diag');
+const C = require('./catalog_g05');
+const { MockUdsProvider } = require('./mock_uds');
+
+const ALLOWED_SIDS = new Set([0x22, 0x19]);
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+/** Hard read-only guard: throws on any non-read service before touching Diag. */
+function assertReadOnly(sid, data) {
+    if (!ALLOWED_SIDS.has(sid)) {
+        throw new Error('PHASE 1 READ-ONLY BLOCK: UDS service 0x' + hex(sid, 2) + ' is forbidden');
+    }
+    if (sid === 0x19 && (!Array.isArray(data) || data[0] !== 0x02)) {
+        throw new Error('PHASE 1 READ-ONLY BLOCK: only 0x19 02 (ReadDTCByStatusMask) is allowed');
+    }
+    if (sid === 0x22 && (!Array.isArray(data) || data.length !== 2)) {
+        throw new Error('PHASE 1 READ-ONLY BLOCK: 0x22 requires a single 2-byte DID');
+    }
+}
+
+class AirSuspReader {
+    constructor(ctx) {
+        this.ctx = ctx;
+        this.log = ctx.log;
+        this.diag = null;
+        this.mock = new MockUdsProvider();
+        this.visible = false;
+        this.running = false;
+        this.probing = false;
+
+        this.snapshotFile = path.join(ctx.dataDir, 'airsusp-snapshot.json');
+        this.lastDumpAt = 0;
+        this.lastDumpError = null;
+
+        this.ecus = {
+            VDP: this._blankEcu(C.ECUS.VDP),
+            EHC: this._blankEcu(C.ECUS.EHC),
+        };
+
+        this.live = {
+            corners: { fl: null, fr: null, rl: null, rr: null },
+            voltagesMv: { fl: null, fr: null, rl: null, rr: null },
+            activeLevel: 3,
+            targetLevel: 3,
+            leveling: false,
+            pressureBar: null,
+            compTempC: null,
+            updatedAt: 0,
+        };
+
+        this.records = {};       // "VDP:D901" -> latest decoded/raw record
+        this.probeResults = [];  // latest read-only DID discovery run
+        this.lastLatencyMs = null;
+        this.lastDtcPollAt = 0;
+    }
+
+    _blankEcu(def) {
+        return {
+            key: def.key,
+            name: def.name,
+            address: def.address,
+            verified: def.verified,
+            online: false,
+            sgbd: null,
+            swVersion: null,
+            lastReplyAt: 0,
+            lastLatencyMs: null,
+            lastError: null,
+            dtcs: [],
+            dtcsAt: 0,
+            dtcNrc: null,
+            dtcRawHex: '',
+        };
+    }
+
+    /** True when Mock UDS should answer instead of live TASU. Off by default on the car. */
+    isMock() {
+        const mode = this.ctx.settings.get('mockUds') || 'auto';
+        if (mode === 'on') return true;
+        if (mode === 'off') return false;
+        const hasNative = this.ctx.signals && typeof this.ctx.signals.hasNative === 'function' && this.ctx.signals.hasNative();
+        return !hasNative;
+    }
+
+    async init() {
+        this.diag = new Diag(this.ctx.signals, this.log);
+        this.diag.quiet = true;
+        await this.diag.init();
+        this.running = true;
+        this._pump().catch((e) => this.log.error('airsusp reader: ' + e));
+    }
+
+    setVisible(on) { this.visible = !!on; }
+
+    /** Feed live speed to mock provider so speed-dependent level & interlock stay realistic. */
+    feedSpeed(kmh) {
+        this.mock.setSpeed(kmh);
+    }
+
+    /** Core strictly read-only physical request (routes to Mock UDS or live Diag). */
+    async _physicalRead(ecuKey, sid, data) {
+        assertReadOnly(sid, data);
+        const def = C.ECUS[ecuKey];
+        if (!def) throw new Error('Unknown ECU key: ' + ecuKey);
+        const addr = def.address;
+        const t0 = Date.now();
+        let uds = null;
+
+        if (this.isMock()) {
+            uds = await this.mock.request(addr, sid, data);
+        } else {
+            if (!this.diag || !this.diag.available || !this.diag.p) {
+                return { uds: null, latencyMs: Date.now() - t0, error: 'TASU unavailable' };
+            }
+            const accept = sid === 0x22
+                ? (b) => b && ((b[0] === 0x62 && b[1] === data[0] && b[2] === data[1]) || (b[0] === 0x7F && b[1] === 0x22))
+                : (b) => b && ((b[0] === 0x59 && b[1] === data[0]) || (b[0] === 0x7F && b[1] === 0x19));
+            uds = await this.diag.physical(addr, sid, data, 1800, accept, {
+                maxRetries: 0,
+                callTimeoutMs: 2500,
+                hardTimeoutMs: 5500,
+                pendingTimeoutMs: 2500,
+            });
+        }
+
+        const latencyMs = Date.now() - t0;
+        const st = this.ecus[ecuKey];
+        if (uds && uds.length) {
+            st.online = true;
+            st.lastReplyAt = Date.now();
+            st.lastLatencyMs = latencyMs;
+            st.lastError = null;
+            this.lastLatencyMs = latencyMs;
+        } else {
+            if (Date.now() - st.lastReplyAt > 6000) st.online = false;
+            st.lastError = 'No response';
+        }
+        return { uds, latencyMs, error: uds ? null : 'No response' };
+    }
+
+    async readDid(ecuKey, didHex) {
+        const did = String(didHex).toUpperCase();
+        if (!/^[0-9A-F]{4}$/.test(did)) throw new Error('Invalid DID: ' + did);
+        const hi = parseInt(did.slice(0, 2), 16);
+        const lo = parseInt(did.slice(2, 4), 16);
+        const { uds, latencyMs } = await this._physicalRead(ecuKey, 0x22, [hi, lo]);
+        const decoded = C.decodeDidResponse(did, uds);
+        const rec = Object.assign({
+            ecu: ecuKey,
+            address: '0x' + hex(C.ECUS[ecuKey].address, 2),
+            latencyMs,
+            at: Date.now(),
+            mock: this.isMock(),
+        }, decoded);
+        this.records[ecuKey + ':' + did] = rec;
+
+        // Update structured state when positive reply decodes cleanly
+        if (rec.ok && rec.values) {
+            const st = this.ecus[ecuKey];
+            if (did === 'F150') st.sgbd = rec.values.sgbd;
+            if (did === 'F189') st.swVersion = rec.values.version;
+            if (ecuKey === 'VDP' && did === 'D901') {
+                this.live.corners = rec.values;
+                this.live.updatedAt = rec.at;
+            }
+            if (ecuKey === 'VDP' && did === 'D904') {
+                this.live.voltagesMv = rec.values;
+            }
+            if (ecuKey === 'EHC' && did === 'D902') {
+                this.live.activeLevel = rec.values.activeLevel;
+                this.live.targetLevel = rec.values.targetLevel;
+                this.live.leveling = rec.values.leveling;
+                this.live.updatedAt = rec.at;
+            }
+            if (ecuKey === 'EHC' && did === 'D903') {
+                this.live.pressureBar = rec.values.pressureBar;
+                this.live.compTempC = rec.values.compTempC;
+            }
+        }
+        return rec;
+    }
+
+    async readDtcs(ecuKey) {
+        const { uds } = await this._physicalRead(ecuKey, 0x19, [0x02, 0x0C]);
+        const st = this.ecus[ecuKey];
+        st.dtcRawHex = C.bytesToHex(uds);
+        const parsed = parseDtcReply(uds, [0x02, 0x0C]);
+        if (parsed.ok) {
+            st.dtcs = parsed.dtcs.map((d) => Object.assign({ ecu: ecuKey }, d));
+            st.dtcsAt = Date.now();
+            st.dtcNrc = null;
+        } else if (parsed.nrc !== null) {
+            st.dtcNrc = 'NRC 0x' + hex(parsed.nrc, 2) + ' (' + (NRC[parsed.nrc] || 'rejected') + ')';
+        }
+        return st.dtcs;
+    }
+
+    /** Run the safe read-only 0x22 DID discovery probe across VDP and EHC. */
+    async runProbe() {
+        if (this.probing) return this.probeResults;
+        this.probing = true;
+        try {
+            this.probeResults = await C.probeReadOnlyDids((ecu, did) => this.readDid(ecu, did), this.log);
+            await this.readDtcs('VDP');
+            await this.readDtcs('EHC');
+        } finally {
+            this.probing = false;
+        }
+        return this.probeResults;
+    }
+
+    /** All active/stored DTCs merged across VDP & EHC. */
+    allDtcs() {
+        return [].concat(this.ecus.VDP.dtcs || [], this.ecus.EHC.dtcs || []);
+    }
+
+    /** True if VDP or EHC has answered within the last 6 seconds. */
+    ecuOnline() {
+        const now = Date.now();
+        return (this.ecus.VDP.online && now - this.ecus.VDP.lastReplyAt < 6000)
+            || (this.ecus.EHC.online && now - this.ecus.EHC.lastReplyAt < 6000);
+    }
+
+    /** Atomic JSON dump to data/airsusp-snapshot.json (modeled on apps/zf8hp/reader.js). */
+    dumpSnapshot(interlockState) {
+        const payload = {
+            format: 1,
+            app: 'yourname_airsusp',
+            phase: 1,
+            readOnly: true,
+            mode: this.isMock() ? 'MOCK_UDS' : 'LIVE_TASU',
+            savedAt: Date.now(),
+            savedAtIso: new Date().toISOString(),
+            interlock: interlockState || null,
+            ecus: {
+                VDP: this.ecus.VDP,
+                EHC: this.ecus.EHC,
+            },
+            live: this.live,
+            records: this.records,
+            probeResults: this.probeResults,
+        };
+        try {
+            try { fs.mkdirSync(this.ctx.dataDir); } catch (mkErr) { if (mkErr.code !== 'EEXIST') throw mkErr; }
+            const tmp = this.snapshotFile + '.tmp';
+            fs.writeFileSync(tmp, JSON.stringify(payload, null, 2));
+            fs.renameSync(tmp, this.snapshotFile);
+            this.lastDumpAt = Date.now();
+            this.lastDumpError = null;
+            this.log.info('airsusp snapshot saved: ' + this.snapshotFile);
+            return { ok: true, file: this.snapshotFile };
+        } catch (e) {
+            this.lastDumpError = String(e.message || e);
+            this.log.warn('airsusp snapshot error: ' + this.lastDumpError);
+            return { ok: false, error: this.lastDumpError };
+        }
+    }
+
+    async _pump() {
+        let didId = false;
+        while (this.running) {
+            if (!this.visible) { await sleep(300); continue; }
+            if (this.probing) { await sleep(200); continue; }
+
+            const mock = this.isMock();
+            if (!mock && (!this.diag || !this.diag.available || !this.diag.p)) {
+                await sleep(500);
+                continue;
+            }
+
+            try {
+                if (!didId) {
+                    await this.readDid('VDP', 'F150');
+                    await this.readDid('EHC', 'F150');
+                    didId = true;
+                }
+                await this.readDid('VDP', 'D901');
+                await this.readDid('EHC', 'D902');
+                await this.readDid('EHC', 'D903');
+
+                const now = Date.now();
+                if (now - this.lastDtcPollAt > 15000) {
+                    this.lastDtcPollAt = now;
+                    await this.readDtcs('VDP');
+                    await this.readDtcs('EHC');
+                }
+            } catch (e) {
+                this.log.warn('airsusp poll: ' + (e.message || e));
+            }
+
+            const intervalMs = Math.max(500, (Number(this.ctx.settings.get('pollInterval')) || 1) * 1000);
+            await sleep(intervalMs);
+        }
+    }
+}
+
+AirSuspReader.assertReadOnly = assertReadOnly;
+module.exports = { AirSuspReader, assertReadOnly };
