@@ -57,6 +57,7 @@ class AirSuspReader {
             corners: { fl: null, fr: null, rl: null, rr: null },
             voltagesMv: { fl: null, fr: null, rl: null, rr: null },
             supplyMv: { fl: null, fr: null, rl: null, rr: null },
+            battV: null,
             activeLevel: 3,
             targetLevel: 3,
             leveling: false,
@@ -186,6 +187,26 @@ class AirSuspReader {
             const st = this.ecus[ecuKey];
             if (did === 'F150') st.sgbd = rec.values.sgbd;
             if (did === 'F189') st.swVersion = rec.values.version;
+            if (ecuKey === 'VDP' && did === 'DC05') {
+                const sign = Number(this.ctx.settings.get('heightSign')) || -1;
+                const c = {
+                    fl: rec.values.fl * sign,
+                    fr: rec.values.fr * sign,
+                    rl: rec.values.rl * sign,
+                    rr: rec.values.rr * sign,
+                };
+                this.live.corners = c;
+                const avg = (c.fl + c.fr + c.rl + c.rr) / 4;
+                if (!this.isMock()) {
+                    const inferred = C.inferLevelFromMm(avg);
+                    this.live.activeLevel = inferred;
+                    this.live.targetLevel = inferred;
+                }
+                this.live.updatedAt = rec.at;
+            }
+            if (ecuKey === 'VDP' && did === '400E') {
+                this.live.battV = rec.values.battV;
+            }
             if (ecuKey === 'VDP' && did === 'D901') {
                 this.live.corners = rec.values;
                 this.live.updatedAt = rec.at;
@@ -519,11 +540,11 @@ class AirSuspReader {
                     await this.readDid('VDP', 'F150');
                     didId = true;
                 }
-                // Live verified VDP 0x76 sensor reads (no more wasted 1.8s timeouts to absent 0x2D!)
+                // Live verified VDP 0x76 reads: DC05 (4-corner mm), DC07 (sensor mV), 400E (battery V)
+                await this.readDid('VDP', 'DC05');
                 await this.readDid('VDP', 'DC07');
-                await this.readDid('VDP', 'DC08');
+                await this.readDid('VDP', '400E');
                 if (mock) {
-                    await this.readDid('VDP', 'D901');
                     await this.readDid('VDP', 'D902');
                     await this.readDid('VDP', 'D903');
                 }

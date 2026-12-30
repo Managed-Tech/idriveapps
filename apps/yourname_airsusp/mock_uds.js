@@ -24,6 +24,12 @@ function uint16BE(val) {
     return [(u >> 8) & 0xFF, u & 0xFF];
 }
 
+function float32BE(val) {
+    const b = Buffer.alloc(4);
+    b.writeFloatBE(val, 0);
+    return [b[0], b[1], b[2], b[3]];
+}
+
 class MockUdsProvider {
     constructor() {
         this.t0 = Date.now();
@@ -170,6 +176,19 @@ class MockUdsProvider {
         if (did === 'F189') {
             const str = 'VDP_G05_SIM_01';
             return [0x62, 0xF1, 0x89].concat(str.split('').map((c) => c.charCodeAt(0)));
+        }
+        if (did === 'DC05') {
+            // Exact real 2019 G05 VDP 0x76 format: 4 x IEEE-754 float32 BE in meters (negative = body raised)
+            return [0x62, 0xDC, 0x05]
+                .concat(float32BE(-this.corners.fl / 1000))
+                .concat(float32BE(-this.corners.fr / 1000))
+                .concat(float32BE(-this.corners.rl / 1000))
+                .concat(float32BE(-this.corners.rr / 1000));
+        }
+        if (did === '400E') {
+            return [0x62, 0x40, 0x0E]
+                .concat(uint16BE(12350))
+                .concat(uint16BE(1294));
         }
         if (did === 'DC07' || did === 'D904') {
             // ~2500 mV at 0 mm, ~18 mV/mm (mirrors real G05 DC07 voltages)

@@ -77,6 +77,13 @@ function readInt(bytes, offset, width, little, signed) {
     return v;
 }
 
+function readFloat32BE(bytes, offset) {
+    if (!bytes || offset + 4 > bytes.length) return null;
+    const buf = Buffer.from([bytes[offset], bytes[offset + 1], bytes[offset + 2], bytes[offset + 3]]);
+    const v = buf.readFloatBE(0);
+    return isFinite(v) ? v : null;
+}
+
 function bytesToHex(arr) {
     if (!arr || !arr.length) return '';
     return Array.from(arr).map((b) => hex(b & 0xFF, 2)).join(' ');
@@ -108,6 +115,50 @@ const DIDS = {
             if (!payload || !payload.length) return { ok: false, error: 'Empty SW version' };
             const ascii = payload.map((b) => (b >= 32 && b <= 126 ? String.fromCharCode(b) : '.')).join('').trim();
             return { ok: true, values: { version: ascii }, summary: ascii || bytesToHex(payload) };
+        },
+    },
+    'DC05': {
+        did: 'DC05',
+        ecu: 'VDP',
+        name: '4-Corner Ride Height (m -> mm, IEEE-754 float32)',
+        verified: true,
+        minBytes: 16,
+        decode(payload) {
+            if (!payload || payload.length < 16) return { ok: false, error: 'Expected >= 16 bytes (4x float32)' };
+            const flM = readFloat32BE(payload, 0);
+            const frM = readFloat32BE(payload, 4);
+            const rlM = readFloat32BE(payload, 8);
+            const rrM = readFloat32BE(payload, 12);
+            if (flM === null || frM === null || rlM === null || rrM === null) {
+                return { ok: false, error: 'Non-finite float32' };
+            }
+            // Confirmed on 2019 G05 (SGBD 0F1F50): raw meters, sign inverted relative to body lift (-1000 mm/m)
+            const fl = flM * 1000;
+            const fr = frM * 1000;
+            const rl = rlM * 1000;
+            const rr = rrM * 1000;
+            return {
+                ok: true,
+                values: { fl, fr, rl, rr },
+                summary: `FL ${fl.toFixed(1)} FR ${fr.toFixed(1)} RL ${rl.toFixed(1)} RR ${rr.toFixed(1)} mm`,
+            };
+        },
+    },
+    '400E': {
+        did: '400E',
+        ecu: 'VDP',
+        name: 'VDP Supply & System Telemetry',
+        verified: true,
+        minBytes: 4,
+        decode(payload) {
+            if (!payload || payload.length < 4) return { ok: false, error: 'Expected >= 4 bytes' };
+            const battV = readInt(payload, 0, 2, false, false) / 1000;
+            const ch2 = readInt(payload, 2, 2, false, false);
+            return {
+                ok: true,
+                values: { battV, ch2 },
+                summary: `${battV.toFixed(2)} V (ch2=${ch2})`,
+            };
         },
     },
     'DC07': {
@@ -380,6 +431,18 @@ function levelById(id) {
     return LEVELS.find((l) => l.id === id) || LEVELS[3]; // default L3 Normal
 }
 
+/** Infer nearest G05 air suspension level (L0..L6) from average 4-corner height offset (mm). */
+function inferLevelFromMm(avgMm) {
+    if (typeof avgMm !== 'number' || !isFinite(avgMm)) return 3;
+    if (avgMm <= -50) return 0; // L0 Ultra Low (-60)
+    if (avgMm <= -30) return 1; // L1 Load (-40)
+    if (avgMm <= -10) return 2; // L2 Sport (-20)
+    if (avgMm < 10) return 3;   // L3 Normal (0)
+    if (avgMm < 30) return 4;   // L4 Offroad 1 (+20)
+    if (avgMm < 50) return 5;   // L5 Offroad 2 (+40)
+    return 6;                   // L6 Max Lift (+60)
+}
+
 module.exports = {
     ECUS,
     LEVELS,
@@ -392,5 +455,6 @@ module.exports = {
     decodeDidResponse,
     probeReadOnlyDids,
     levelById,
+    inferLevelFromMm,
     bytesToHex,
 };

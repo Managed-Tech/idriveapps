@@ -269,8 +269,12 @@ mgu.run({
             const ty = 374;
             cv.fillRect(1084, ty - 12, 472, 1, withAlpha(t.text, 0.14));
             const rows = [
-                ['Reservoir pressure', isNum(reader.live.pressureBar) ? reader.live.pressureBar.toFixed(1) + ' bar' : '--'],
-                ['Compressor temp', isNum(reader.live.compTempC) ? Math.round(reader.live.compTempC) + ' °C' : '--'],
+                reader.isMock()
+                    ? ['Reservoir pressure', isNum(reader.live.pressureBar) ? reader.live.pressureBar.toFixed(1) + ' bar' : '--']
+                    : ['VDP battery (400E)', isNum(reader.live.battV) ? reader.live.battV.toFixed(2) + ' V' : '--'],
+                reader.isMock()
+                    ? ['Compressor temp', isNum(reader.live.compTempC) ? Math.round(reader.live.compTempC) + ' °C' : '--']
+                    : ['4-corner avg', isNum(corners.fl) ? fmtSigned((corners.fl + corners.fr + corners.rl + corners.rr) / 4) + ' mm' : '--'],
                 ['Vehicle speed', isNum(il.speedKmh) ? il.speedKmh.toFixed(1) + ' km/h' : '--'],
             ];
             rows.forEach((r, i) => {
