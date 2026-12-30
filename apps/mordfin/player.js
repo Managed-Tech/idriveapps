@@ -207,7 +207,7 @@ class WasmVideoStream {
             port: parsed.port || (isHttps ? 443 : 80),
             path: parsed.path || '/',
             method: 'GET',
-            headers: { 'User-Agent': 'Mordfin/1.3.0 (BMW MGU)' },
+            headers: { 'User-Agent': 'Mordfin/1.4.0 (BMW MGU)' },
             timeout: 20000,
         };
         if (isHttps && this.allowInsecureTls) reqOpts.rejectUnauthorized = false;
@@ -448,6 +448,7 @@ class MordfinPlayer {
         this.clockTimer = null;
         this.reportTimer = null;
         this.gen = 0;
+        this._ending = false;
         this.listeners = [];
 
         this.log.info('player: toolchain ' + JSON.stringify({
@@ -662,9 +663,9 @@ class MordfinPlayer {
         this._emit();
     }
 
-    _saveAndReportStop() {
+    _saveAndReportStop(skipClock) {
         if (!this.item) return;
-        this._updateClock();
+        if (!skipClock) this._updateClock();
         this.cfg.setResume(this.item.Id, this.positionSec, this.durationSec);
         this.jf.reportPlaybackStopped(this.item, this.positionSec);
     }
@@ -751,15 +752,55 @@ class MordfinPlayer {
     }
 
     _onTrackEnded() {
-        this._saveAndReportStop();
-        if (!this.next()) {
-            this._stopEngines();
-            this._stopTimers();
-            this._unbindVideo();
+        if (this._ending) return;
+        this._ending = true;
+        try {
+            // Transition state & stop timers BEFORE saving/reporting so _updateClock() can never recurse!
             this.state = 'paused';
-            this.positionSec = 0;
-            this._emit();
+            this._stopTimers();
+            this._saveAndReportStop(true);
+            if (!this.next()) {
+                this._killActiveEncodings();
+                this._stopEngines();
+                this._unbindVideo();
+                this.state = 'paused';
+                this.hasVideoFrame = false;
+                this.fps = 0;
+                this.positionSec = 0;
+                this.startAnchorSec = 0;
+                this.bmwClockMs = null;
+                this.bmwClockAt = 0;
+                this.bmwAudioStartedAt = 0;
+                this._emit();
+            }
+        } finally {
+            this._ending = false;
         }
+    }
+
+    _clusterMeta(item) {
+        if (!item) return {};
+        const title = item.Name || 'Mordfin';
+        let artist = '';
+        let album = '';
+        if (item.Type === 'Audio' || item.MediaType === 'Audio') {
+            artist = (Array.isArray(item.Artists) && item.Artists.length ? item.Artists.join(', ') : '') || item.AlbumArtist || 'Jellyfin';
+            album = item.Album || 'Mordfin';
+        } else if (item.Type === 'Episode') {
+            const ep = (item.ParentIndexNumber != null ? 'S' + item.ParentIndexNumber : '') +
+                (item.IndexNumber != null ? 'E' + item.IndexNumber : '');
+            artist = [item.SeriesName, ep].filter(Boolean).join(' · ') || 'Jellyfin';
+            album = item.SeriesName || 'Mordfin';
+        } else {
+            artist = item.ProductionYear ? String(item.ProductionYear) : 'Jellyfin';
+            album = 'Mordfin';
+        }
+        return {
+            title: title,
+            artist: artist,
+            album: album,
+            durationMs: this.durationSec > 0 ? Math.round(this.durationSec * 1000) : 0,
+        };
     }
 
     _chooseFfmpegAudio() {
@@ -840,16 +881,25 @@ class MordfinPlayer {
 
         const audioPrefLang = this.ctx.settings.get('audioLang') || 'auto';
         const subPrefLang = this.ctx.settings.get('subLang') || 'off';
+        const audioBitrate = parseInt(this.ctx.settings.get('audioBitrate'), 10) || 320000;
         const streams = pickStreamIndices(this.item, audioPrefLang, subPrefLang);
+        // Keep background chunks <= ~12 MiB in /tmp tmpfs across all bitrates (320k -> ~5 min, 128k -> 10 min)
+        const nextChunkMs = Math.min(600000, Math.max(240000, Math.round((12 * 1024 * 1024 * 8000) / audioBitrate)));
 
         // 1. Start BMW native speaker audio via CommandControl (0xB020) + MediaPlayer (0xB042)
         if (wantBmwAudio) {
             const startFreshAudio = () => {
                 const audioSid = this.jf.nextPlaySessionId('a');
                 this.activeSessionIds.push(audioSid);
-                const mp3Url = this.jf.audioMp3Url(this.item, startSec, audioSid, { audioStreamIndex: streams.audioStreamIndex });
-                this.log.info('player: starting BMW MediaPlayer audio stream @ ' + Math.round(startSec) + 's (' + audioSid + ')');
-                this.bmwAudio.playUrl(mp3Url, startSec, 'mp3').then(() => {
+                const mp3Url = this.jf.audioMp3Url(this.item, startSec, audioSid, {
+                    audioStreamIndex: streams.audioStreamIndex,
+                    audioBitrate: audioBitrate,
+                });
+                const meta = this._clusterMeta(this.item);
+                meta.coverPromise = this.jf && this.jf.fetchCoverJpeg ? this.jf.fetchCoverJpeg(this.item) : null;
+                meta.nextChunkMs = nextChunkMs;
+                this.log.info('player: starting BMW MediaPlayer audio stream @ ' + Math.round(startSec) + 's (' + Math.round(audioBitrate / 1000) + ' kbps, ' + audioSid + ')');
+                this.bmwAudio.playUrl(mp3Url, startSec, 'mp3', meta).then(() => {
                     if (this.gen !== myGen) return;
                     this.state = 'playing';
                     this.bmwAudioStartedAt = Date.now();

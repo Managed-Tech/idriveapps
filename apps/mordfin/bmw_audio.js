@@ -34,8 +34,8 @@ const LANG_CODE = 7695972; // BMW OapGenericMedia languageCode ("eng")
 const CC_IFACE = 'org.genivi.am.commandinterface.CommandControl';
 const MP_IFACE = 'de.bmw.infotainment.entertainment.mediaplayer.MediaPlayer';
 
-const FIRST_CHUNK_MS = 45000;   // 45s (~720 KiB @ 128k CBR) -> fast ~1s startup, fully closed file
-const NEXT_CHUNK_MS = 600000;   // 10 min (~9.6 MiB @ 128k CBR) -> long uninterrupted playback, low /tmp RAM
+const FIRST_CHUNK_MS = 30000;   // 30s (~1.2 MiB @ 320k / 480 KiB @ 128k) -> fast startup, fully closed file
+const NEXT_CHUNK_MS = 300000;   // 5 min (~12 MiB @ 320k CBR) -> long uninterrupted playback, safe /tmp RAM
 const MAX_QUEUED_CHUNKS = 2;    // backpressure HTTP download so /tmp stays under ~25 MiB on long movies
 
 // MPEG Layer III bitrate & sample-rate tables for exact frame boundary splitting
@@ -142,9 +142,61 @@ function isXingOrInfoFrame(buf, off, size) {
     return false;
 }
 
+function synchsafe32(n) {
+    return Buffer.from([(n >> 21) & 0x7f, (n >> 14) & 0x7f, (n >> 7) & 0x7f, n & 0x7f]);
+}
+
+function id3Utf16Frame(id, text) {
+    if (!text) return null;
+    const body = Buffer.concat([Buffer.from([0x01, 0xff, 0xfe]), Buffer.from(String(text), 'utf16le'), Buffer.from([0x00, 0x00])]);
+    const hdr = Buffer.alloc(10);
+    hdr.write(id, 0, 4, 'ascii');
+    hdr.writeUInt32BE(body.length, 4);
+    return Buffer.concat([hdr, body]);
+}
+
+function id3AsciiFrame(id, text) {
+    if (!text) return null;
+    const body = Buffer.concat([Buffer.from([0x00]), Buffer.from(String(text), 'ascii'), Buffer.from([0x00])]);
+    const hdr = Buffer.alloc(10);
+    hdr.write(id, 0, 4, 'ascii');
+    hdr.writeUInt32BE(body.length, 4);
+    return Buffer.concat([hdr, body]);
+}
+
+function id3ApicFrame(jpegBuf) {
+    if (!jpegBuf || jpegBuf.length < 4 || jpegBuf[0] !== 0xff || jpegBuf[1] !== 0xd8) return null;
+    const prefix = Buffer.concat([Buffer.from([0x00]), Buffer.from('image/jpeg', 'ascii'), Buffer.from([0x00, 0x03, 0x00])]);
+    const body = Buffer.concat([prefix, jpegBuf]);
+    const hdr = Buffer.alloc(10);
+    hdr.write('APIC', 0, 4, 'ascii');
+    hdr.writeUInt32BE(body.length, 4);
+    return Buffer.concat([hdr, body]);
+}
+
+/**
+ * Build a compliant ID3v2.3 tag (UTF-16LE with BOM for full Hebrew/Unicode support + JPEG APIC front cover)
+ * so BMW OapGenericMedia displays song title, artist, album, and cover art on the Digital Instrument Cluster & HUD.
+ */
+function buildId3v23Tag(meta) {
+    if (!meta) return null;
+    const frames = [];
+    if (meta.title) frames.push(id3Utf16Frame('TIT2', meta.title));
+    if (meta.artist) frames.push(id3Utf16Frame('TPE1', meta.artist));
+    if (meta.album) frames.push(id3Utf16Frame('TALB', meta.album));
+    if (meta.durationMs > 0) frames.push(id3AsciiFrame('TLEN', String(Math.round(meta.durationMs))));
+    if (meta.coverJpeg) frames.push(id3ApicFrame(meta.coverJpeg));
+    const valid = frames.filter(Boolean);
+    if (!valid.length) return null;
+    const payload = Buffer.concat(valid);
+    const hdr = Buffer.concat([Buffer.from('ID3', 'ascii'), Buffer.from([3, 0, 0]), synchsafe32(payload.length)]);
+    return Buffer.concat([hdr, payload]);
+}
+
 /**
  * Splits a progressive CBR MP3 HTTP stream on exact MPEG Layer III frame boundaries into
- * 100% closed, finalized .mp3 files so BMW mediaengine never reads a growing or VBR-corrupted file.
+ * 100% closed, finalized .mp3 files (each prefixed with ID3v2.3 cluster metadata + cover art)
+ * so BMW mediaengine never reads a growing or VBR-corrupted file.
  */
 class Mp3FrameChunker {
     constructor(opts) {
@@ -154,6 +206,7 @@ class Mp3FrameChunker {
         this.baseOffsetMs = opts.baseOffsetMs || 0;
         this.firstChunkMs = opts.firstChunkMs || FIRST_CHUNK_MS;
         this.nextChunkMs = opts.nextChunkMs || NEXT_CHUNK_MS;
+        this.getId3Tag = opts.getId3Tag || (() => null);
         this.onChunkReady = opts.onChunkReady || (() => {});
 
         this.buf = Buffer.alloc(0);
@@ -165,6 +218,7 @@ class Mp3FrameChunker {
 
         this.chunkIdx = 0;
         this.fd = null;
+        this.memFrames = null; // Chunk 0 buffered in RAM so cover art download finishes before byte 0 is written
         this.chunkPath = '';
         this.chunkBytes = 0;
         this.chunkDurMs = 0;
@@ -173,24 +227,61 @@ class Mp3FrameChunker {
     }
 
     _openNext() {
-        if (this.fd !== null || this.closed) return;
+        if (this.fd !== null || this.memFrames !== null || this.closed) return;
         this.chunkPath = path.join(this.tmpDir, this.prefix + '_c' + this.chunkIdx + '.' + this.ext);
-        this.fd = fs.openSync(this.chunkPath, 'w', 0o644);
-        try { fs.fchmodSync(this.fd, 0o644); } catch (e) {}
         this.chunkBytes = 0;
         this.chunkDurMs = 0;
+        if (this.chunkIdx === 0) {
+            this.memFrames = [];
+            return;
+        }
+        this.fd = fs.openSync(this.chunkPath, 'w', 0o644);
+        try { fs.fchmodSync(this.fd, 0o644); } catch (e) {}
+        const tag = this.getId3Tag();
+        if (tag && tag.length) fs.writeSync(this.fd, tag, 0, tag.length);
+    }
+
+    _writeFrame(buf, off, len) {
+        if (this.memFrames !== null) {
+            this.memFrames.push(Buffer.from(buf.slice(off, off + len)));
+        } else if (this.fd !== null) {
+            fs.writeSync(this.fd, buf, off, len);
+        }
+        this.chunkBytes += len;
     }
 
     _closeCurrent() {
-        if (this.fd === null) return;
-        const fd = this.fd;
-        this.fd = null;
-        try { fs.closeSync(fd); } catch (e) {}
+        if (this.fd === null && this.memFrames === null) return;
+        let totalBytes = this.chunkBytes;
+        if (this.memFrames !== null) {
+            const parts = this.memFrames;
+            this.memFrames = null;
+            if (totalBytes > 0) {
+                const tag = this.getId3Tag();
+                const fd = fs.openSync(this.chunkPath, 'w', 0o644);
+                try {
+                    try { fs.fchmodSync(fd, 0o644); } catch (e) {}
+                    if (tag && tag.length) {
+                        fs.writeSync(fd, tag, 0, tag.length);
+                        totalBytes += tag.length;
+                    }
+                    for (let i = 0; i < parts.length; i++) {
+                        fs.writeSync(fd, parts[i], 0, parts[i].length);
+                    }
+                } finally {
+                    try { fs.closeSync(fd); } catch (e) {}
+                }
+            }
+        } else if (this.fd !== null) {
+            const fd = this.fd;
+            this.fd = null;
+            try { fs.closeSync(fd); } catch (e) {}
+        }
         if (this.chunkBytes > 0) {
             const info = {
                 index: this.chunkIdx,
                 path: this.chunkPath,
-                bytes: this.chunkBytes,
+                bytes: totalBytes,
                 startOffsetMs: Math.round(this.streamCursorMs),
                 durMs: Math.round(this.chunkDurMs),
             };
@@ -265,9 +356,8 @@ class Mp3FrameChunker {
                 }
             }
 
-            if (this.fd === null) this._openNext();
-            fs.writeSync(this.fd, this.buf, off, hdr.size);
-            this.chunkBytes += hdr.size;
+            if (this.fd === null && this.memFrames === null) this._openNext();
+            this._writeFrame(this.buf, off, hdr.size);
             this.chunkDurMs += hdr.durMs;
             off += hdr.size;
 
@@ -293,8 +383,7 @@ class Mp3FrameChunker {
             const raw = Buffer.concat(this.rawFallback);
             this.rawFallback = [];
             this._openNext();
-            fs.writeSync(this.fd, raw, 0, raw.length);
-            this.chunkBytes += raw.length;
+            this._writeFrame(raw, 0, raw.length);
             this.chunkDurMs = Math.max(2000, Math.round((raw.length / 16000) * 1000));
         }
         this._closeCurrent();
@@ -303,6 +392,7 @@ class Mp3FrameChunker {
 
     abort() {
         this.closed = true;
+        this.memFrames = null;
         if (this.fd !== null) {
             try { fs.closeSync(this.fd); } catch (e) {}
             this.fd = null;
@@ -687,10 +777,13 @@ class BmwAudioPlayer {
     }
 
     /**
-     * Stream CBR MP3 from Jellyfin, split into 100% closed frame-aligned .mp3 chunks on /tmp/mordfin-media/,
+     * Stream CBR MP3 from Jellyfin, split into 100% closed frame-aligned .mp3 chunks on /tmp/mordfin-media/
+     * (each prefixed with ID3v2.3 metadata & JPEG cover art for BMW Instrument Cluster),
      * and play seamlessly via BMW MediaPlayer.
+     * metaOpts (optional): { title, artist, album, durationMs, coverJpeg, coverPromise, firstChunkMs, nextChunkMs }
      */
-    async playUrl(audioUrl, startOffsetSec, ext) {
+    async playUrl(audioUrl, startOffsetSec, ext, metaOpts) {
+        metaOpts = metaOpts || {};
         const myGen = ++this.gen;
         const wasActive = !!(this.playing || this.isPaused || this.connId !== null);
         this.playReady = false;
@@ -711,6 +804,24 @@ class BmwAudioPlayer {
         this.readyChunks = [];
         this.activeChunk = null;
         this.currentFile = '';
+
+        // Prepare live ID3v2.3 cluster metadata (updated automatically if async cover art arrives before Chunk 0 writes)
+        const meta = {
+            title: metaOpts.title || '',
+            artist: metaOpts.artist || '',
+            album: metaOpts.album || '',
+            durationMs: metaOpts.durationMs || 0,
+            coverJpeg: metaOpts.coverJpeg || null,
+        };
+        let cachedId3 = buildId3v23Tag(meta);
+        if (!meta.coverJpeg && metaOpts.coverPromise && typeof metaOpts.coverPromise.then === 'function') {
+            metaOpts.coverPromise.then((jpg) => {
+                if (this.gen === myGen && jpg && jpg.length >= 4) {
+                    meta.coverJpeg = jpg;
+                    cachedId3 = buildId3v23Tag(meta);
+                }
+            }).catch(() => {});
+        }
 
         const ok = await this.init();
         if (this.gen !== myGen) return;
@@ -774,8 +885,9 @@ class BmwAudioPlayer {
                 prefix: prefix,
                 ext: ext || 'mp3',
                 baseOffsetMs: this.baseOffsetMs,
-                firstChunkMs: this.firstChunkMs,
-                nextChunkMs: this.nextChunkMs,
+                firstChunkMs: metaOpts.firstChunkMs || this.firstChunkMs,
+                nextChunkMs: metaOpts.nextChunkMs || this.nextChunkMs,
+                getId3Tag: () => cachedId3,
                 onChunkReady: onChunkReady,
             });
             this.chunker = chunker;
@@ -790,7 +902,7 @@ class BmwAudioPlayer {
                     port: parsed.port || (isHttps ? 443 : 80),
                     path: parsed.path || '/',
                     method: 'GET',
-                    headers: { 'User-Agent': 'Mordfin/1.3.0 (BMW MGU)' },
+                    headers: { 'User-Agent': 'Mordfin/1.4.0 (BMW MGU)' },
                     timeout: 30000,
                 };
                 if (isHttps && this.allowInsecureTls) reqOpts.rejectUnauthorized = false;
@@ -957,4 +1069,4 @@ class BmwAudioPlayer {
     }
 }
 
-module.exports = { BmwAudioPlayer, Mp3FrameChunker, parseMp3FrameHeader, SOURCE_ID, SINK_ID, LANG_CODE, CC_IFACE, MP_IFACE };
+module.exports = { BmwAudioPlayer, Mp3FrameChunker, parseMp3FrameHeader, buildId3v23Tag, SOURCE_ID, SINK_ID, LANG_CODE, CC_IFACE, MP_IFACE };

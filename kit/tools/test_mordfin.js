@@ -30,7 +30,7 @@ const { JellyfinClient, fmtTime, fmtDuration } = require(path.join(ROOT, 'apps',
 const { SetupServer } = require(path.join(ROOT, 'apps', 'mordfin', 'setup_server'));
 const { MgvfWriter, MordfinPlayer, MGVF_MAGIC, MGVF_HEADER_BYTES } = require(path.join(ROOT, 'apps', 'mordfin', 'player'));
 const { TsH264Demuxer, splitAnnexBNals } = require(path.join(ROOT, 'apps', 'mordfin', 'ts_demux'));
-const { BmwAudioPlayer, Mp3FrameChunker, SOURCE_ID, SINK_ID } = require(path.join(ROOT, 'apps', 'mordfin', 'bmw_audio'));
+const { BmwAudioPlayer, Mp3FrameChunker, buildId3v23Tag, SOURCE_ID, SINK_ID } = require(path.join(ROOT, 'apps', 'mordfin', 'bmw_audio'));
 const { pickStreamIndices, tr } = require(path.join(ROOT, 'apps', 'mordfin', 'he'));
 const tinyh264 = require(path.join(ROOT, 'apps', 'mordfin', 'tinyh264_wasm'));
 const { DemoProvider } = require(path.join(ROOT, 'apps', 'mordfin', 'demo'));
@@ -704,13 +704,41 @@ function httpJson(port, method, urlPath, bodyObj) {
             },
         };
         const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'mordfin-chk-'));
+        const fakeJpg = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46, 0xff, 0xd9]);
         const aud = new BmwAudioPlayer({ log: { info() {}, warn() {}, error() {} }, signals: mockSignals }, null, {
             tmpDir,
             firstChunkMs: 1200, // 50 frames = 1200ms in chunk 0, remaining 70 frames = 1680ms in chunk 1
             nextChunkMs: 600000,
             onEnded: () => { endedFired = true; },
         });
-        await aud.playUrl('http://127.0.0.1:' + mp3Srv.address().port + '/ep.mp3', 0, 'mp3');
+        // Override playFile assertion to allow ID3v2.3 header before 0xFF 0xFB frames
+        const origCall = mockSignals.call;
+        mockSignals.call = async (p, method, params) => {
+            if (method === 'playFile') {
+                playedPaths.push(params.path);
+                assert(fs.existsSync(params.path), 'closed chunk must exist on disk');
+                const bytes = fs.readFileSync(params.path);
+                // Must start with our ID3v2.3 cluster metadata tag ('ID3\x03\x00') containing TIT2, TPE1, APIC
+                assert.strictEqual(bytes.slice(0, 3).toString('ascii'), 'ID3', 'ID3v2.3 header at byte 0');
+                assert.strictEqual(bytes[3], 3);
+                assert(bytes.indexOf(Buffer.from('TIT2')) > 0, 'TIT2 title frame present');
+                assert(bytes.indexOf(Buffer.from('TPE1')) > 0, 'TPE1 artist frame present');
+                assert(bytes.indexOf(Buffer.from('APIC')) > 0, 'APIC album art frame present');
+                const id3Sz = 10 + (((bytes[6] & 0x7f) << 21) | ((bytes[7] & 0x7f) << 14) | ((bytes[8] & 0x7f) << 7) | (bytes[9] & 0x7f));
+                assert.strictEqual(bytes[id3Sz], 0xff, 'CBR MP3 frame follows ID3v2.3 tag');
+                assert.strictEqual(bytes[id3Sz + 1], 0xfb);
+                assert.strictEqual(bytes.indexOf(Buffer.from('Xing')), -1, 'Xing header must be stripped');
+                return { EntError: 'OK' };
+            }
+            return origCall(p, method, params);
+        };
+        await aud.playUrl('http://127.0.0.1:' + mp3Srv.address().port + '/ep.mp3', 0, 'mp3', {
+            title: 'אל תתפלא',
+            artist: 'Yaakov Israel',
+            album: 'אל תתפלא',
+            durationMs: 240000,
+            coverJpeg: fakeJpg,
+        });
         assert.strictEqual(playedPaths.length, 1, 'chunk 0 started playing');
         assert.strictEqual(aud.readyChunks.length, 1, 'chunk 1 closed and queued in background');
 
@@ -775,6 +803,43 @@ function httpJson(port, method, urlPath, bodyObj) {
         const picked = pickStreamIndices(sampleItem, 'heb', 'heb');
         assert.strictEqual(picked.audioStreamIndex, 2);
         assert.strictEqual(picked.subtitleStreamIndex, 4);
+    });
+
+    await test('player: track end does NOT crash with stack overflow (1-item & multi-item queue) + 320 kbps default', () => {
+        const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'mordfin-end-'));
+        const cfg = new MordfinConfig(tmp);
+        cfg.setSession('http://127.0.0.1:8096', { AccessToken: 'T', User: { Id: 'U', Name: 'm' } }, { ServerName: 'JF' });
+        const jf = new JellyfinClient(cfg);
+
+        // Verify 320 kbps default bitrate
+        const mp3Def = jf.audioMp3Url({ Id: 's1', Name: 'Song' }, 0);
+        assert(mp3Def.indexOf('AudioBitRate=320000') > 0, 'default MP3 bitrate should be 320 kbps');
+
+        // Verify ID3v2.3 tag builder with Hebrew UTF-16LE + JPEG APIC
+        const tag = buildId3v23Tag({ title: 'אל תתפלא', artist: 'יעקב ישראל', album: 'אלבום', durationMs: 185000, coverJpeg: Buffer.from([0xff, 0xd8, 0xff, 0xd9]) });
+        assert(tag && tag.slice(0, 3).toString('ascii') === 'ID3');
+        assert(tag.indexOf(Buffer.from('אל תתפלא', 'utf16le')) > 0, 'Hebrew UTF-16LE title encoded in ID3v2.3');
+
+        // Verify reaching durationSec in _updateClock() ends cleanly without infinite recursion!
+        const settingsMap = { videoQuality: '720p', maxBitrate: '4000000', audioBitrate: '320000', audioOutput: 'auto', transcode: 'auto' };
+        const fakeCtx = { log: { info() {}, warn() {}, error() {} }, settings: { get: (k) => settingsMap[k] }, video() {} };
+        const player = new MordfinPlayer(fakeCtx, cfg, jf);
+        const s1 = { Id: 'd1', Name: 'Track 1', Type: 'Audio', RunTimeTicks: 10 * 10000000, _demo: true };
+        const s2 = { Id: 'd2', Name: 'Track 2', Type: 'Audio', RunTimeTicks: 10 * 10000000, _demo: true };
+
+        // Multi-item queue: finishing track 1 advances cleanly to track 2
+        player.play(s1, { queue: [s1, s2], index: 0, startSec: 0 });
+        player.playStartedAt = Date.now() - 20000; // past 10s duration
+        player._updateClock();
+        assert.strictEqual(player.item.Id, 'd2', 'must advance cleanly to next track in queue');
+        assert.strictEqual(player.state, 'playing');
+
+        // Last item in queue: finishing track 2 pauses cleanly at 0 without stack overflow
+        player.playStartedAt = Date.now() - 20000;
+        player._updateClock();
+        assert.strictEqual(player.state, 'paused', 'must pause cleanly at end of last track');
+        assert.strictEqual(player.positionSec, 0);
+        player.stop();
     });
 
     await test('build: dist/mordfin declares mguInternet: true and BMW MediaPlayer/CommandControl signals', () => {

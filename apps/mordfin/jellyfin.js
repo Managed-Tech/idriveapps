@@ -462,13 +462,14 @@ class JellyfinClient {
         const id = encodeURIComponent(item.Id);
         const startTicks = startSec >= 0.5 ? Math.floor(startSec * TICKS_PER_SEC) : 0;
         const psid = playSessionId || this.nextPlaySessionId('a');
+        const bitrate = parseInt(opts.audioBitrate, 10) || 320000;
         const aq = {
             Static: 'false',
             Context: 'Streaming',
             MediaSourceId: this._mediaSourceId(item),
             PlaySessionId: psid,
             AudioCodec: 'mp3',
-            AudioBitRate: 128000,
+            AudioBitRate: bitrate,
             AudioChannels: 2,
             AudioSampleRate: 48000,
             EnableAudioVbrEncoding: 'false',
@@ -530,6 +531,43 @@ class JellyfinClient {
             api_key: this.cfg.data.accessToken || undefined,
         };
         return base + '/Items/' + encodeURIComponent(itemId) + '/Images/' + (imageType || 'Primary') + '?' + querystring.stringify(cleanQuery(q));
+    }
+
+    coverJpegUrl(item, size) {
+        const base = normalizeServerUrl(this.cfg.data.serverUrl);
+        if (!base || !item || !item.Id) return '';
+        const hasPrimary = !!(item.ImageTags && item.ImageTags.Primary);
+        const imgId = hasPrimary ? item.Id : (item.AlbumId || item.SeriesId || item.Id);
+        const dim = size || 300;
+        const q = {
+            maxWidth: dim,
+            maxHeight: dim,
+            quality: 85,
+            format: 'Jpg',
+            api_key: this.cfg.data.accessToken || undefined,
+        };
+        return base + '/Items/' + encodeURIComponent(imgId) + '/Images/Primary?' + querystring.stringify(cleanQuery(q));
+    }
+
+    async fetchCoverJpeg(item) {
+        if (!item || !item.Id || item._demo) return null;
+        if (!this._coverCache) this._coverCache = new Map();
+        const key = (item.ImageTags && item.ImageTags.Primary) ? item.Id : (item.AlbumId || item.SeriesId || item.Id);
+        if (this._coverCache.has(key)) return this._coverCache.get(key);
+        const url = this.coverJpegUrl(item, 300);
+        if (!url) return null;
+        try {
+            const buf = await this._rawRequest('GET', url, { binary: true, timeout: 3500, maxBytes: 180 * 1024 }, 0);
+            if (buf && buf.length >= 4 && buf[0] === 0xff && buf[1] === 0xd8) {
+                if (this._coverCache.size >= 24) {
+                    const firstKey = this._coverCache.keys().next().value;
+                    this._coverCache.delete(firstKey);
+                }
+                this._coverCache.set(key, buf);
+                return buf;
+            }
+        } catch (e) {}
+        return null;
     }
 
     async fetchBinary(fullUrl, maxBytes) {
