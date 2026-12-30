@@ -325,23 +325,32 @@ mgu.run({
                 }
             });
 
-            // Phase 2 Apply + OEM Reset action bar
+            // Phase 2 Apply + Direct DC11 Level + OEM Reset action bar
             const fy = 462 + ex;
             if (cv.own) {
                 const applyLbl = reader.controlBusy
                     ? 'Sending...'
                     : ('Apply ' + selPreset.label + ' (' + (selPreset.targetOffsetMm >= 0 ? '+' : '') + selPreset.targetOffsetMm + 'mm)');
-                G.button(cv, t, 44, fy, 470, 38, applyLbl, () => {
+                G.button(cv, t, 44, fy, 330, 38, applyLbl, () => {
                     reader.applyHeightOffset(selPreset.targetOffsetMm, interlock);
                 }, { key: 'applyPreset', primary: il.armed, color: selPreset.extended ? AMBER : BLUE, busy: !il.armed || reader.controlBusy });
 
-                G.button(cv, t, 530, fy, 240, 38, 'OEM Reset (AB78)', () => {
+                const dc11Code = selPreset.targetOffsetMm < 0 ? C.CONTROL.VEHICLE_HEIGHT_ENUM.LOW
+                    : selPreset.targetOffsetMm > 0 ? C.CONTROL.VEHICLE_HEIGHT_ENUM.HIGH
+                    : C.CONTROL.VEHICLE_HEIGHT_ENUM.NORMAL;
+                const dc11Name = selPreset.targetOffsetMm < 0 ? 'Low' : selPreset.targetOffsetMm > 0 ? 'High' : 'Norm';
+                G.button(cv, t, 386, fy, 178, 38, 'DC11 ' + dc11Name, () => {
+                    reader.applyDirectLevel(dc11Code, dc11Name, interlock);
+                }, { key: 'dc11Btn', color: BLUE, busy: !il.armed || reader.controlBusy });
+
+                G.button(cv, t, 576, fy, 168, 38, 'OEM Reset', () => {
                     reader.resetToFactoryOem(interlock);
                 }, { key: 'oemReset', color: GREEN, busy: !il.armed || reader.controlBusy });
             }
-            const ctrlTxt = reader.lastControlResult || (il.armed ? 'Ready (2E DC2C..2F)' : 'DISARMED');
-            const clipCtrl = ctrlTxt.length > 26 ? ctrlTxt.slice(0, 23) + '...' : ctrlTxt;
-            cv.text(clipCtrl, 984, fy + 26, 17, reader.lastControlOk === false ? RED : (reader.lastControlOk ? GREEN : t.dim), { align: 'right' });
+            // Show full NRC code without truncating the hex digits!
+            const ctrlTxt = reader.lastControlResult || (il.armed ? 'Ready' : 'DISARMED');
+            const clipCtrl = ctrlTxt.length > 30 ? ctrlTxt.slice(0, 29) : ctrlTxt;
+            cv.text(clipCtrl, 986, fy + 26, 16, reader.lastControlOk === false ? RED : (reader.lastControlOk ? GREEN : t.dim), { align: 'right' });
 
             // Right panel: Arm / Disarm (2-Step) + Real-Time Safety Interlocks
             G.panel(cv, t, 1024, 44, 552, 468, 'Arm / Disarm & Safety Interlocks');

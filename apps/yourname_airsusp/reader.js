@@ -46,6 +46,7 @@ function assertPhase2Control(sid, data) {
     if (!Array.isArray(data)) throw new Error('CONTROL BLOCK: invalid payload');
     if (sid === 0x10 && data.length === 1 && (data[0] === 0x01 || data[0] === 0x03)) return;
     if (sid === 0x31 && data.length === 3 && data[0] === 0x01 && data[1] === 0xAB && data[2] === 0x78) return;
+    if (sid === 0x2E && data.length === 4 && data[0] === 0xDC && data[1] === 0x11) return;
     if (sid === 0x2E && data.length === 6) {
         const did = hex(data[0], 2) + hex(data[1], 2);
         if (ALLOWED_OFFSET_DIDS.has(did)) return;
@@ -354,7 +355,7 @@ class AirSuspReader {
                 trace.steps.push({ cmd: '2E ' + did, ok: r.ok, rawHex: r.rawHex, error: r.error });
                 if (!r.ok) {
                     await this._physicalControl(0x10, [0x01]).catch(() => {});
-                    const msg = '2E ' + did + ' refused: ' + r.error;
+                    const msg = did + ': ' + r.error;
                     this.lastControlOk = false; this.lastControlResult = msg;
                     interlock.endActuating(false, msg);
                     return { ok: false, error: msg };
@@ -367,6 +368,46 @@ class AirSuspReader {
             trace.steps.push({ cmd: '10 01', ok: s2.ok, rawHex: s2.rawHex, error: s2.error });
 
             const okMsg = 'Applied ' + (targetMm >= 0 ? '+' : '') + targetMm + ' mm (VL/VR/HL/HR)';
+            this.lastControlOk = true;
+            this.lastControlResult = okMsg;
+            interlock.endActuating(true, okMsg);
+            return { ok: true, msg: okMsg };
+        } finally {
+            this.controlLog.push(trace);
+            if (this.controlLog.length > 20) this.controlLog.shift();
+            this.controlBusy = false;
+            this.dumpSnapshot(null);
+        }
+    }
+
+    /**
+     * Phase 2: Direct EHC Vehicle Height command (10 03 -> 2E DC 11 <uint16 BE> -> 10 01).
+     * code: 0x0002 (Low), 0x0008 (Normal), 0x0010 (High).
+     */
+    async applyDirectLevel(code, label, interlock) {
+        if (this.controlBusy) return { ok: false, error: 'Command already in progress' };
+        if (!interlock.beginActuating()) return { ok: false, error: 'Not ARMED' };
+        this.controlBusy = true;
+        const trace = { at: Date.now(), op: 'applyDirectLevel', code, label, steps: [] };
+        try {
+            const s1 = await this._physicalControl(0x10, [0x03]);
+            trace.steps.push({ cmd: '10 03', ok: s1.ok, rawHex: s1.rawHex, error: s1.error });
+            if (!s1.ok) {
+                const msg = '10 03: ' + s1.error;
+                this.lastControlOk = false; this.lastControlResult = msg;
+                interlock.endActuating(false, msg);
+                return { ok: false, error: msg };
+            }
+            const r = await this._physicalControl(0x2E, [0xDC, 0x11, (code >> 8) & 0xFF, code & 0xFF]);
+            trace.steps.push({ cmd: '2E DC11', ok: r.ok, rawHex: r.rawHex, error: r.error });
+            await this._physicalControl(0x10, [0x01]).catch(() => {});
+            if (!r.ok) {
+                const msg = 'DC11: ' + r.error;
+                this.lastControlOk = false; this.lastControlResult = msg;
+                interlock.endActuating(false, msg);
+                return { ok: false, error: msg };
+            }
+            const okMsg = 'DC11 ' + label + ' OK (' + r.rawHex + ')';
             this.lastControlOk = true;
             this.lastControlResult = okMsg;
             interlock.endActuating(true, okMsg);
