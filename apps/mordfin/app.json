@@ -2,7 +2,7 @@
   "id": "mordfin",
   "title": "Mordfin",
   "description": "Jellyfin media client for BMW MGU (iDrive 7 & 8): Movies, TV Shows & Music with hardware-composited video, phone QR & Quick Connect setup, and parked-only driving mode",
-  "version": "1.0.1",
+  "version": "1.1.0",
   "vendor": "custom",
   "loggingId": "OAMF",
   "iconGlyph": "MF",
@@ -17,6 +17,20 @@
   "signals": {
     "de.bmw.infotainment.vehicle.Vehicle2": {
       "statusCarSpeed2": "rs"
+    },
+    "org.genivi.am.commandinterface.CommandControl": {
+      "_instances": "1",
+      "_optional": "BMW AudioManager routing for car speaker playback",
+      "listOfMainConnections": "rs",
+      "_methods": ["connect", "disconnect"]
+    },
+    "de.bmw.infotainment.entertainment.mediaplayer.MediaPlayer": {
+      "_instances": "OapGenericMedia",
+      "_optional": "BMW native MediaPlayer for audio playback through car speakers",
+      "playerState": "rs",
+      "currentItemTime": "rs",
+      "_methods": ["playFile", "setTime", "sendButtonEvent"],
+      "_broadcasts": ["playbackErrorEvent"]
     }
   },
   "screens": [
@@ -45,9 +59,9 @@
       "type": "choice",
       "default": "720p",
       "options": [
-        ["720p", "720p (Recommended)"],
-        ["480p", "480p (Low CPU)"],
-        ["1080p", "1080p (High)"],
+        ["720p", "720p / 360p WASM (Recommended)"],
+        ["480p", "480p / 270p WASM (Fastest)"],
+        ["1080p", "1080p (FFmpeg only)"],
         ["audio", "Audio only"]
       ]
     },
@@ -69,7 +83,8 @@
       "type": "choice",
       "default": "auto",
       "options": [
-        ["auto", "Auto (Pulse / ALSA)"],
+        ["auto", "Auto (BMW Speakers / Pulse / ALSA)"],
+        ["bmw", "BMW MediaPlayer (Car Speakers)"],
         ["pulse", "PulseAudio"],
         ["alsa", "ALSA"],
         ["none", "Muted / None"]

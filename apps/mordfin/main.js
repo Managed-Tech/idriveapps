@@ -936,10 +936,11 @@ mgu.run({
                     }
                     cv.text(clipText(cv, p.item.Name, 40, 1200, { font: 'bold' }), vx + vw / 2, vy + vh * 0.36, 40, '#ffffff', { align: 'center', font: 'bold' });
                     cv.text(clipText(cv, itemSubtitle(p.item), 22, 1100), vx + vw / 2, vy + vh * 0.36 + 38, 22, JF_CYAN, { align: 'center' });
-                    const statusLine = p.state === 'loading' ? 'Buffering stream from Jellyfin...'
-                        : p.state === 'error' ? ('Playback error: ' + p.errorMsg)
-                        : p.simulated ? (p.item._demo ? 'DEMO VIDEO PREVIEW · MGVF hardware video ready on MGU' : (p.errorMsg || 'Simulated playback (ffmpeg not installed)'))
-                        : 'Waiting for first video frame...';
+                    const statusLine = p.state === 'error' ? ('Playback error: ' + p.errorMsg)
+                        : p.errorMsg ? p.errorMsg
+                        : p.state === 'loading' ? 'Buffering video & BMW audio from Jellyfin...'
+                        : p.simulated ? 'DEMO VIDEO PREVIEW · Built-in WASM H.264 & BMW Audio ready'
+                        : 'Decoding video stream (' + p.videoBackend + ')...';
                     cv.text(clipText(cv, statusLine, 19, 1200), vx + vw / 2, vy + vh * 0.58, 19, p.state === 'error' ? RED : AMBER, { align: 'center', font: 'bold' });
                 }
 
@@ -948,7 +949,7 @@ mgu.run({
                     // Top info bar
                     cv.roundRect(vx + 12, vy + 10, vw - 24, 52, 10, withAlpha('#000000', 0.68));
                     cv.text(clipText(cv, p.item.Name, 24, 900, { font: 'bold' }), vx + 30, vy + 43, 24, '#ffffff', { font: 'bold' });
-                    const metaRight = (p.fps ? (p.fps + ' fps · ') : '') + (settings.get('videoQuality') || '720p') + ' · Audio: ' + p.audioBackend;
+                    const metaRight = (p.fps ? (p.fps + ' fps · ') : '') + (p.videoBackend || 'wasm') + ' · Audio: ' + p.audioBackend;
                     cv.text(metaRight, vx + vw - 30, vy + 42, 18, JF_CYAN, { align: 'right', font: 'num' });
 
                     // Bottom transport bar
@@ -1160,10 +1161,10 @@ mgu.run({
             const up = uplink.summary();
             cv.text(clipText(cv, up.label, 18, 880, { font: 'bold' }), 44, dy + 18, 18, up.online ? GREEN : RED, { font: 'bold' });
             const tools = player.tools;
-            const ffTxt = tools.ffmpeg ? 'FFmpeg: OK' : 'FFmpeg: MISSING';
-            const audTxt = 'Audio: ' + (tools.ffmpegPulse ? 'Pulse' : tools.pacat ? 'pacat' : tools.ffmpegAlsa ? 'ALSA' : tools.aplay ? 'aplay' : 'none');
+            const decTxt = tools.ffmpeg ? 'Decoder: FFmpeg + WASM' : 'Decoder: WASM H.264 (Built-in)';
+            const audTxt = 'Audio: ' + (tools.bmwAudio ? 'BMW MediaPlayer' : tools.ffmpegPulse ? 'Pulse' : tools.pacat ? 'pacat' : tools.ffmpegAlsa ? 'ALSA' : tools.aplay ? 'aplay' : 'PC preview');
             const gpuVid = ctx.display && ctx.display.hasVideo && ctx.display.hasVideo() ? 'GPU Video: READY' : 'GPU Video: STANDBY';
-            cv.text(ffTxt + '   ·   ' + audTxt + '   ·   ' + gpuVid, 44, dy + 44, 17, tools.ffmpeg ? GREEN : AMBER, { font: 'bold' });
+            cv.text(decTxt + '   ·   ' + audTxt + '   ·   ' + gpuVid, 44, dy + 44, 17, (tools.bmwAudio || tools.ffmpeg) ? GREEN : JF_CYAN, { font: 'bold' });
             cv.text('Config: ' + clipText(cv, cfg.file, 15, 880), 44, dy + 68, 15, t.dim);
 
             // Right panel: Phone QR Web Setup + Quick Connect Code Display

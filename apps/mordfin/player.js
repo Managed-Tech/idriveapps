@@ -2,26 +2,33 @@
 /**
  * player.js - Mordfin media playback engine for BMW MGU (Node 8.7+).
  *
- * Video path:
- *   FFmpeg decodes Jellyfin H.264 stream -> raw I420 frames on stdout ->
- *   triple-buffered MGVF v1 shared-memory file (/dev/shm/mgu-video-mordfin) ->
- *   mgu-render hardware GLES2 YUV->RGB shader (OP_VIDEO / MI_VIDEO).
+ * Dual-tier real playback on BMW MGU (zero manual setup required):
+ *   1. Built-In Native MGU Engine (default on stock MGU without ffmpeg):
+ *      - Audio: BMW native SOME/IP CommandControl (0xB020) + MediaPlayer (0xB042)
+ *               playing Jellyfin MP3 audio from /tmp/mordfin-media/ directly through the car speakers.
+ *      - Video: Built-in WebAssembly H.264 Baseline decoder (tinyh264_wasm.js) fed by a
+ *               pure-JS MPEG-TS demuxer (ts_demux.js) writing raw I420 frames to
+ *               /dev/shm/mgu-video-mordfin -> mgu-render GLES2 hardware YUV->RGB shader,
+ *               lip-synced to BMW MediaPlayer's live audio clock!
+ *   2. Native FFmpeg Engine (optional, when ffmpeg is installed on the unit):
+ *      - Full 720p/1080p decode via FFmpeg + StreamBridge -> MGVF I420 + PulseAudio/ALSA/BMW audio.
  *
- * Audio path:
- *   Auto-detects PulseAudio (ffmpeg pulse muxer or pacat), ALSA (ffmpeg alsa or aplay),
- *   with automatic audio-only mode for Music items and Parked-Only driving mode!
- *
- * Graceful fallback:
- *   In Demo mode or when FFmpeg is not present on the host (e.g. PC emulator), runs
- *   an accurate simulated playback clock so all transport controls, seek, queue, and
- *   driving-safety transitions can be tested end-to-end.
+ * Seamless Driving Safety:
+ *   When vehicle moves (> 3 km/h) with Parked-Only enabled, video decoding stops immediately
+ *   while BMW MediaPlayer audio continues playing uninterrupted!
  */
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
+const http = require('http');
+const https = require('https');
+const urlMod = require('url');
 const { spawn, spawnSync } = require('child_process');
 const { ticksToSec } = require('./jellyfin');
 const { StreamBridge } = require('./uplink');
+const { TsH264Demuxer } = require('./ts_demux');
+const { BmwAudioPlayer } = require('./bmw_audio');
+const tinyh264 = require('./tinyh264_wasm');
 
 const MGVF_MAGIC = 0x4656474d; // "MGVF"
 const MGVF_HEADER_BYTES = 64;
@@ -77,7 +84,6 @@ class MgvfWriter {
             hdr.writeUInt32LE(matrix != null ? matrix : (h >= 720 ? 1 : 0), 28); // 1=BT.709, 0=BT.601
             hdr.writeUInt32LE(0, 32);               // range = 0 (limited 16-235)
             fs.writeSync(fd, hdr, 0, MGVF_HEADER_BYTES, 0);
-            // Preallocate full triple-buffer so renderer never sees a short file
             fs.ftruncateSync(fd, total);
             this.fd = fd;
             this.w = w;
@@ -127,14 +133,195 @@ class MgvfWriter {
     }
 }
 
+/* ---------------- Built-In WebAssembly H.264 Video Stream ---------------- */
+
+class WasmVideoStream {
+    constructor(uplink, mgvf, opts) {
+        opts = opts || {};
+        this.uplink = uplink;
+        this.mgvf = mgvf;
+        this.log = opts.log || { info: () => {}, warn: () => {} };
+        this.allowInsecureTls = opts.allowInsecureTls !== false;
+        this.getClockMs = opts.getClockMs || (() => 0);
+        this.onFirstFrame = opts.onFirstFrame || (() => {});
+        this.onFrame = opts.onFrame || (() => {});
+        this.onError = opts.onError || (() => {});
+
+        this.active = false;
+        this.paused = false;
+        this.req = null;
+        this.res = null;
+        this.decoder = null;
+        this.demux = null;
+        this.queue = [];
+        this.pumpTimer = null;
+        this.firstFrameSent = false;
+        this.eof = false;
+    }
+
+    async start(tsUrl) {
+        this.stop();
+        this.active = true;
+        this.paused = false;
+        this.firstFrameSent = false;
+        this.eof = false;
+        this.queue = [];
+
+        const mod = await tinyh264.loadModule();
+        if (!this.active) return;
+
+        this.decoder = new tinyh264.TinyH264Decoder(mod, (pic, w, h) => {
+            if (!this.active || !w || !h) return;
+            const ew = w & ~1, eh = h & ~1;
+            if (!this.mgvf.open(ew, eh, eh >= 720 ? 1 : 0)) return;
+            const frameBuf = Buffer.from(pic.buffer, pic.byteOffset, pic.byteLength);
+            this.mgvf.writeFrame(frameBuf);
+            if (!this.firstFrameSent) {
+                this.firstFrameSent = true;
+                this.onFirstFrame(ew, eh);
+            }
+            this.onFrame(ew, eh);
+        });
+
+        this.demux = new TsH264Demuxer((nals, ptsMs) => {
+            if (!this.active) return;
+            const hasKey = nals.some((n) => n.length > 4 && (n[4] & 0x1f) === 5);
+            this.queue.push({ nals: nals, ptsMs: ptsMs, key: hasKey });
+            if (this.queue.length >= 20 && this.res && this.res.pause) {
+                try { this.res.pause(); } catch (e) {}
+            }
+        });
+
+        this._connect(tsUrl, 0);
+        this.pumpTimer = setInterval(() => this._pump(), 14);
+    }
+
+    _connect(targetUrl, redirects) {
+        let parsed;
+        try { parsed = urlMod.parse(targetUrl); } catch (e) { this.onError(String(e)); return; }
+        const isHttps = parsed.protocol === 'https:';
+        const mod = isHttps ? https : http;
+        const reqOpts = {
+            hostname: parsed.hostname,
+            port: parsed.port || (isHttps ? 443 : 80),
+            path: parsed.path || '/',
+            method: 'GET',
+            headers: { 'User-Agent': 'Mordfin/1.1.0 (BMW MGU)' },
+            timeout: 20000,
+        };
+        if (isHttps && this.allowInsecureTls) reqOpts.rejectUnauthorized = false;
+        if (this.uplink) this.uplink.applyToRequest(reqOpts, parsed.hostname, isHttps);
+
+        const req = mod.request(reqOpts, (res) => {
+            if (!this.active) { res.resume(); return; }
+            const st = res.statusCode || 0;
+            if ((st === 301 || st === 302 || st === 307 || st === 308) && res.headers.location && redirects < 4) {
+                res.resume();
+                this._connect(urlMod.resolve(targetUrl, res.headers.location), redirects + 1);
+                return;
+            }
+            if (st < 200 || st >= 300) {
+                res.resume();
+                this.onError('Video stream HTTP ' + st);
+                return;
+            }
+            this.res = res;
+            res.on('data', (chunk) => {
+                if (this.active && this.demux) this.demux.push(chunk);
+            });
+            res.on('end', () => {
+                if (this.active && this.demux) this.demux.flush();
+                this.eof = true;
+            });
+            res.on('error', (e) => {
+                if (this.active) this.onError('Video stream error: ' + (e && e.message || e));
+            });
+        });
+        this.req = req;
+        req.on('error', (e) => {
+            if (this.active) this.onError('Video connect error: ' + (e && e.message || e));
+        });
+        req.on('timeout', () => {
+            req.abort();
+            if (this.active) this.onError('Video stream timed out');
+        });
+        req.end();
+    }
+
+    _pump() {
+        if (!this.active || this.paused || !this.decoder || !this.queue.length) return;
+        const clockMs = this.getClockMs();
+
+        // Always decode the first frame immediately so picture appears right away
+        if (!this.firstFrameSent) {
+            const au = this.queue.shift();
+            this._decodeAu(au);
+            this._maybeResume();
+            return;
+        }
+
+        const front = this.queue[0];
+        if (front.ptsMs > clockMs + 25) return; // wait for audio clock
+
+        // If significantly behind audio clock, jump ahead to the latest keyframe in the queue
+        if (clockMs - front.ptsMs > 300 && this.queue.length > 2) {
+            let keyIdx = -1;
+            for (let i = this.queue.length - 1; i >= 1; i--) {
+                if (this.queue[i].key && this.queue[i].ptsMs <= clockMs + 60) { keyIdx = i; break; }
+            }
+            if (keyIdx > 0) this.queue.splice(0, keyIdx);
+        }
+
+        // Decode at most 1 access unit per timer tick so 60 fps UI stays silky smooth
+        const au = this.queue.shift();
+        this._decodeAu(au);
+        this._maybeResume();
+    }
+
+    _decodeAu(au) {
+        if (!au || !au.nals || !this.decoder) return;
+        for (let i = 0; i < au.nals.length; i++) {
+            try {
+                this.decoder.decode(au.nals[i]);
+            } catch (e) {
+                this.log.warn('wasm_video decode: ' + (e && e.message || e));
+            }
+        }
+    }
+
+    _maybeResume() {
+        if (this.queue.length <= 10 && this.res && this.res.resume) {
+            try { this.res.resume(); } catch (e) {}
+        }
+    }
+
+    setPaused(p) {
+        this.paused = !!p;
+    }
+
+    stop() {
+        this.active = false;
+        this.paused = false;
+        if (this.pumpTimer) { clearInterval(this.pumpTimer); this.pumpTimer = null; }
+        if (this.req) { try { this.req.abort(); } catch (e) {} this.req = null; }
+        this.res = null;
+        this.queue = [];
+        this.demux = null;
+        if (this.decoder) {
+            try { this.decoder.release(); } catch (e) {}
+            this.decoder = null;
+        }
+    }
+}
+
+/* ---------------- Toolchain Probe ---------------- */
+
 function whichExe(candidates) {
     for (let i = 0; i < candidates.length; i++) {
         const c = candidates[i];
         if (!c) continue;
         if (c.indexOf('/') >= 0 || c.indexOf('\\') >= 0) {
-            try {
-                if (fs.existsSync(c)) return c;
-            } catch (e) {}
+            try { if (fs.existsSync(c)) return c; } catch (e) {}
             continue;
         }
         try {
@@ -145,7 +332,7 @@ function whichExe(candidates) {
     return '';
 }
 
-function probeToolchain(customFfmpeg) {
+function probeToolchain(customFfmpeg, hasBmwAudio) {
     const info = {
         ffmpeg: '',
         ffmpegPulse: false,
@@ -153,6 +340,8 @@ function probeToolchain(customFfmpeg) {
         pacat: '',
         aplay: '',
         pulseServer: process.env.PULSE_SERVER || '',
+        wasmH264: true,
+        bmwAudio: !!hasBmwAudio,
     };
     const ffCandidates = [
         customFfmpeg,
@@ -186,10 +375,13 @@ function probeToolchain(customFfmpeg) {
 }
 
 function qualityDims(q) {
+    if (q === '360p') return { w: 640, h: 360 };
     if (q === '480p') return { w: 854, h: 480 };
-    if (q === '1080p') return { w: 1280, h: 720 }; // capped to MGU 1920x720 display height for crisp 60fps
-    return { w: 1024, h: 576 };                   // sweet spot for Intel Apollo Lake + 16:9 inside 720p HMI
+    if (q === '1080p') return { w: 1280, h: 720 };
+    return { w: 1024, h: 576 };
 }
+
+/* ---------------- Main MordfinPlayer ---------------- */
 
 class MordfinPlayer {
     constructor(ctx, cfg, jf) {
@@ -198,15 +390,34 @@ class MordfinPlayer {
         this.jf = jf;
         this.log = ctx.log;
         this.mgvf = new MgvfWriter(videoShmPath(), ctx.log);
-        this.tools = probeToolchain(cfg.data.ffmpegPath);
+        this.bmwAudio = new BmwAudioPlayer(ctx, jf && jf.uplink, {
+            allowInsecureTls: cfg && cfg.data && cfg.data.allowInsecureTls !== false,
+            onTime: (totalMs) => {
+                if (this.state === 'playing' || this.state === 'loading') {
+                    this.state = 'playing';
+                    this.bmwClockMs = totalMs - this.startAnchorSec * 1000;
+                    this.bmwClockAt = Date.now();
+                    this.positionSec = totalMs / 1000;
+                }
+            },
+            onEnded: () => {
+                if (this.state === 'playing') this._onTrackEnded();
+            },
+            onError: (msg) => {
+                this.log.warn('player bmwAudio: ' + msg);
+                this.errorMsg = msg;
+                this._emit();
+            },
+        });
+        this.tools = probeToolchain(cfg.data.ffmpegPath, this.bmwAudio.hasNative());
 
         this.state = 'idle';            // 'idle' | 'loading' | 'playing' | 'paused' | 'error'
         this.item = null;
         this.queue = [];
         this.queueIndex = -1;
         this.audioOnly = false;
-        this.userAudioOnly = false;     // user explicitly toggled audio-only
-        this.drivingLocked = false;     // parkedOnly && moving forced audio-only
+        this.userAudioOnly = false;
+        this.drivingLocked = false;
         this.simulated = false;
         this.videoBound = false;
         this.hasVideoFrame = false;
@@ -215,15 +426,19 @@ class MordfinPlayer {
         this.positionSec = 0;
         this.startAnchorSec = 0;
         this.playStartedAt = 0;
+        this.bmwClockMs = null;
+        this.bmwClockAt = 0;
         this.framesDecoded = 0;
         this.fps = 0;
         this.fpsCounter = 0;
         this.fpsAt = Date.now();
         this.errorMsg = '';
+        this.videoBackend = 'wasm';
         this.audioBackend = 'none';
 
         this.ffProc = null;
         this.audioProc = null;
+        this.wasmVideo = null;
         this.bridge = new StreamBridge(jf && jf.uplink, cfg && cfg.data && cfg.data.allowInsecureTls !== false, ctx.log);
         this.clockTimer = null;
         this.reportTimer = null;
@@ -232,13 +447,14 @@ class MordfinPlayer {
 
         this.log.info('player: toolchain ' + JSON.stringify({
             ffmpeg: this.tools.ffmpeg || 'none',
+            wasmH264: true,
+            bmwAudio: this.tools.bmwAudio,
             pulse: this.tools.ffmpegPulse || !!this.tools.pacat,
             alsa: this.tools.ffmpegAlsa || !!this.tools.aplay,
         }));
 
         process.on('exit', () => {
-            this._killProcs();
-            this.bridge.stop();
+            this._stopEngines();
             this.mgvf.unlink();
         });
     }
@@ -251,7 +467,7 @@ class MordfinPlayer {
         return item.Type !== 'Audio' && item.MediaType !== 'Audio';
     }
 
-    /** Play an item (optionally with a queue array and index, and startSec). */
+    /** Play an item (optionally with queue, index, startSec, resume, audioOnly). */
     play(item, opts) {
         opts = opts || {};
         if (!item) return;
@@ -299,6 +515,17 @@ class MordfinPlayer {
         }
         if (shouldLock && !this.audioOnly) {
             this.log.info('player: vehicle moving (parked-only) -> switching to audio-only driving mode at ' + Math.floor(this.positionSec) + 's');
+            this.audioOnly = true;
+            if (this.wasmVideo) {
+                // Seamless zero-gap transition: drop video decoder while BMW audio keeps playing!
+                this.wasmVideo.stop();
+                this.wasmVideo = null;
+                this._unbindVideo();
+                this.hasVideoFrame = false;
+                this.fps = 0;
+                this._emit();
+                return;
+            }
             const wasPaused = this.state === 'paused';
             this._startStream(this.positionSec, false);
             if (wasPaused) this.pause();
@@ -309,9 +536,19 @@ class MordfinPlayer {
 
     toggleAudioOnly() {
         if (!this.item || !this.isVideoItem(this.item)) return;
-        if (this.drivingLocked && this.audioOnly) return; // cannot enable video while moving
+        if (this.drivingLocked && this.audioOnly) return;
         this.userAudioOnly = !this.userAudioOnly;
         if (this.state === 'playing' || this.state === 'loading') {
+            if (this.userAudioOnly && this.wasmVideo) {
+                this.audioOnly = true;
+                this.wasmVideo.stop();
+                this.wasmVideo = null;
+                this._unbindVideo();
+                this.hasVideoFrame = false;
+                this.fps = 0;
+                this._emit();
+                return;
+            }
             this._startStream(this.positionSec, false);
         } else {
             this.audioOnly = this._effectiveAudioOnly();
@@ -328,9 +565,15 @@ class MordfinPlayer {
     pause() {
         if (!this.item || (this.state !== 'playing' && this.state !== 'loading')) return;
         this._updateClock();
-        this._killProcs();
-        this._stopTimers();
         this.state = 'paused';
+        if (this.audioBackend === 'bmw' && this.bmwAudio.playing) {
+            this.bmwAudio.pause().catch(() => {});
+            if (this.wasmVideo) this.wasmVideo.setPaused(true);
+            this._stopTimers();
+        } else {
+            this._stopEngines();
+            this._stopTimers();
+        }
         this.cfg.setResume(this.item.Id, this.positionSec, this.durationSec);
         this.jf.reportPlaybackProgress(this.item, this.positionSec, true);
         this._emit();
@@ -338,6 +581,19 @@ class MordfinPlayer {
 
     resume() {
         if (!this.item || this.state === 'playing') return;
+        if (this.audioBackend === 'bmw' && this.bmwAudio.isPaused) {
+            this.state = 'playing';
+            this.playStartedAt = Date.now();
+            this.startAnchorSec = this.positionSec;
+            this.bmwAudio.resume().catch((e) => {
+                this.log.warn('player resume fallback: ' + e);
+                this._startStream(this.positionSec, false);
+            });
+            if (this.wasmVideo) this.wasmVideo.setPaused(false);
+            this._startTimers();
+            this._emit();
+            return;
+        }
         this._startStream(this.positionSec, false);
     }
 
@@ -352,6 +608,7 @@ class MordfinPlayer {
         const target = Math.max(0, Math.min(this.durationSec > 0 ? this.durationSec - 1 : 999999, sec));
         this.positionSec = target;
         if (this.state === 'paused') {
+            this._stopEngines();
             this._emit();
             return;
         }
@@ -382,7 +639,7 @@ class MordfinPlayer {
 
     stop() {
         this._saveAndReportStop();
-        this._killProcs();
+        this._stopEngines();
         this._stopTimers();
         this._unbindVideo();
         this.state = 'idle';
@@ -415,8 +672,10 @@ class MordfinPlayer {
         this.mgvf.close();
     }
 
-    _killProcs() {
+    _stopEngines() {
         this.bridge.stop();
+        if (this.wasmVideo) { this.wasmVideo.stop(); this.wasmVideo = null; }
+        this.bmwAudio.stop().catch(() => {});
         [this.ffProc, this.audioProc].forEach((p) => {
             if (!p) return;
             try { p.kill('SIGTERM'); } catch (e) {}
@@ -432,10 +691,21 @@ class MordfinPlayer {
         if (this.reportTimer) { clearInterval(this.reportTimer); this.reportTimer = null; }
     }
 
+    _streamClockMs() {
+        if (this.bmwClockMs !== null && this.bmwClockAt > 0) {
+            return Math.max(0, this.bmwClockMs + (Date.now() - this.bmwClockAt));
+        }
+        return Math.max(0, Date.now() - this.playStartedAt);
+    }
+
     _updateClock() {
         if (this.state === 'playing' && this.playStartedAt > 0) {
-            const elapsed = (Date.now() - this.playStartedAt) / 1000;
-            this.positionSec = this.startAnchorSec + Math.max(0, elapsed);
+            if (this.bmwClockMs !== null && this.bmwClockAt > 0) {
+                this.positionSec = this.startAnchorSec + (this.bmwClockMs + Math.max(0, Date.now() - this.bmwClockAt)) / 1000;
+            } else {
+                const elapsed = (Date.now() - this.playStartedAt) / 1000;
+                this.positionSec = this.startAnchorSec + Math.max(0, elapsed);
+            }
             if (this.durationSec > 0 && this.positionSec >= this.durationSec) {
                 this.positionSec = this.durationSec;
                 this._onTrackEnded();
@@ -446,7 +716,7 @@ class MordfinPlayer {
     _onTrackEnded() {
         this._saveAndReportStop();
         if (!this.next()) {
-            this._killProcs();
+            this._stopEngines();
             this._stopTimers();
             this._unbindVideo();
             this.state = 'paused';
@@ -455,20 +725,11 @@ class MordfinPlayer {
         }
     }
 
-    _chooseAudioBackend() {
+    _chooseFfmpegAudio() {
         const pref = this.ctx.settings.get('audioOutput') || 'auto';
         if (pref === 'none') return 'none';
-        if (pref === 'pulse') {
-            if (this.tools.ffmpegPulse) return 'ffmpeg-pulse';
-            if (this.tools.pacat) return 'pacat';
-            return 'none';
-        }
-        if (pref === 'alsa') {
-            if (this.tools.ffmpegAlsa) return 'ffmpeg-alsa';
-            if (this.tools.aplay) return 'aplay';
-            return 'none';
-        }
-        // auto: prefer PulseAudio on MGU, then ALSA
+        if (pref === 'pulse') return this.tools.ffmpegPulse ? 'ffmpeg-pulse' : (this.tools.pacat ? 'pacat' : 'none');
+        if (pref === 'alsa') return this.tools.ffmpegAlsa ? 'ffmpeg-alsa' : (this.tools.aplay ? 'aplay' : 'none');
         if (this.tools.ffmpegPulse && (this.tools.pulseServer || process.platform === 'linux')) return 'ffmpeg-pulse';
         if (this.tools.pacat) return 'pacat';
         if (this.tools.ffmpegAlsa) return 'ffmpeg-alsa';
@@ -478,7 +739,7 @@ class MordfinPlayer {
 
     _startStream(startSec, isNewPlay) {
         const myGen = ++this.gen;
-        this._killProcs();
+        this._stopEngines();
         this._stopTimers();
         this.audioOnly = this._effectiveAudioOnly();
         this.hasVideoFrame = false;
@@ -489,22 +750,21 @@ class MordfinPlayer {
         this.startAnchorSec = startSec;
         this.positionSec = startSec;
         this.playStartedAt = Date.now();
+        this.bmwClockMs = null;
+        this.bmwClockAt = 0;
         this.errorMsg = '';
 
         if (isNewPlay) {
             this.jf.reportPlaybackStart(this.item, startSec, false);
         }
 
-        // Demo items or hosts without ffmpeg -> smooth simulated playback
-        if (this.item._demo || !this.tools.ffmpeg) {
+        // Demo library items -> smooth simulated playback
+        if (this.item._demo) {
             this.simulated = true;
-            this.audioBackend = this.item._demo ? 'demo' : 'no-ffmpeg';
+            this.videoBackend = 'demo';
+            this.audioBackend = 'demo';
             this._unbindVideo();
             this.state = 'playing';
-            if (!this.item._demo && !this.tools.ffmpeg) {
-                this.errorMsg = 'ffmpeg not found on unit (install ffmpeg for real decode)';
-                this.log.warn('player: ' + this.errorMsg);
-            }
             this._startTimers();
             this._emit();
             return;
@@ -514,6 +774,101 @@ class MordfinPlayer {
         const quality = this.ctx.settings.get('videoQuality') || '720p';
         const maxBitrate = this.ctx.settings.get('maxBitrate') || '4000000';
         const transcode = this.ctx.settings.get('transcode') || 'auto';
+        const audioPref = this.ctx.settings.get('audioOutput') || 'auto';
+
+        // Prefer native FFmpeg if installed AND user didn't force BMW MediaPlayer
+        if (this.tools.ffmpeg && audioPref !== 'bmw') {
+            this._startFfmpegStream(myGen, startSec, quality, maxBitrate, transcode);
+            return;
+        }
+
+        // Built-In MGU Engine: BMW native SOME/IP MediaPlayer audio + TinyH264 WASM H.264 video!
+        this._startBuiltinMguStream(myGen, startSec, quality, maxBitrate, audioPref);
+    }
+
+    _startBuiltinMguStream(myGen, startSec, quality, maxBitrate, audioPref) {
+        this.state = 'loading';
+        this.videoBackend = this.audioOnly ? 'none' : 'wasm-h264';
+        const wantBmwAudio = audioPref !== 'none' && (this.bmwAudio.hasNative() || (this.ctx.signals && this.ctx.signals._mockBmwAudio));
+        this.audioBackend = wantBmwAudio ? 'bmw' : 'none';
+        this._emit();
+
+        // 1. Start BMW native speaker audio via CommandControl (0xB020) + MediaPlayer (0xB042)
+        if (wantBmwAudio) {
+            const mp3Url = this.jf.audioMp3Url(this.item, startSec);
+            this.log.info('player: starting BMW MediaPlayer audio stream');
+            this.bmwAudio.playUrl(mp3Url, startSec, 'mp3').then(() => {
+                if (this.gen !== myGen) return;
+                this.state = 'playing';
+                this.playStartedAt = Date.now();
+                this._emit();
+            }, (e) => {
+                if (this.gen !== myGen) return;
+                const msg = 'BMW audio: ' + ((e && e.message) || e);
+                this.log.warn('player: ' + msg);
+                this.errorMsg = msg;
+                if (this.audioOnly) this.state = 'error';
+                this._emit();
+            });
+        } else if (this.audioOnly) {
+            this.state = 'playing';
+            this.errorMsg = 'BMW MediaPlayer only available on car head unit';
+        }
+
+        // 2. Start built-in WebAssembly H.264 video decoder -> /dev/shm/mgu-video-mordfin -> mgu-render
+        if (!this.audioOnly) {
+            const tsUrl = this.jf.wasmVideoTsUrl(this.item, { quality, maxBitrate, startSec });
+            this.log.info('player: starting built-in WASM H.264 video stream (' + quality + ')');
+            const wv = new WasmVideoStream(this.jf && this.jf.uplink, this.mgvf, {
+                log: this.log,
+                allowInsecureTls: this.cfg && this.cfg.data && this.cfg.data.allowInsecureTls !== false,
+                getClockMs: () => this._streamClockMs(),
+                onFirstFrame: (w, h) => {
+                    if (this.gen !== myGen) return;
+                    this._bindVideo();
+                    this.hasVideoFrame = true;
+                    this.state = 'playing';
+                    if (!wantBmwAudio) this.playStartedAt = Date.now();
+                    this.log.info('player: first WASM H.264 frame ' + w + 'x' + h + ' -> ' + this.mgvf.filePath);
+                    this._emit();
+                },
+                onFrame: () => {
+                    if (this.gen !== myGen) return;
+                    this.framesDecoded++;
+                    this.fpsCounter++;
+                    const now = Date.now();
+                    if (now - this.fpsAt >= 1000) {
+                        this.fps = Math.round(this.fpsCounter * 1000 / (now - this.fpsAt));
+                        this.fpsCounter = 0;
+                        this.fpsAt = now;
+                    }
+                },
+                onError: (msg) => {
+                    if (this.gen !== myGen) return;
+                    this.log.warn('player wasm video: ' + msg);
+                    this.errorMsg = msg;
+                    if (!wantBmwAudio) this.state = 'error';
+                    this._emit();
+                },
+            });
+            this.wasmVideo = wv;
+            wv.start(tsUrl).catch((e) => {
+                if (this.gen !== myGen) return;
+                this.errorMsg = 'WASM H.264 init failed: ' + ((e && e.message) || e);
+                this.log.warn('player: ' + this.errorMsg);
+                if (!wantBmwAudio) this.state = 'error';
+                this._emit();
+            });
+        } else {
+            this._unbindVideo();
+        }
+
+        this._startTimers();
+        this._emit();
+    }
+
+    _startFfmpegStream(myGen, startSec, quality, maxBitrate, transcode) {
+        this.videoBackend = this.audioOnly ? 'none' : 'ffmpeg';
         const url = this.jf.streamUrl(this.item, {
             audioOnly: this.audioOnly,
             quality: quality,
@@ -528,8 +883,6 @@ class MordfinPlayer {
             return;
         }
 
-        // When mgu-uplink is active (or HTTPS stream), proxy through our local 127.0.0.1 StreamBridge
-        // so FFmpeg never depends on offline /etc/resolv.conf or FFmpeg TLS/SNI support.
         const useBridge = !!(this.jf && this.jf.uplink && this.jf.uplink.isPresent());
         const inputPromise = useBridge ? this.bridge.start(url) : Promise.resolve(url);
 
@@ -548,7 +901,7 @@ class MordfinPlayer {
     }
 
     _spawnFfmpeg(myGen, url, quality) {
-        const audioMode = this._chooseAudioBackend();
+        const audioMode = this._chooseFfmpegAudio();
         this.audioBackend = audioMode;
         const env = Object.assign({}, process.env);
         if (this.tools.pulseServer && !env.PULSE_SERVER) env.PULSE_SERVER = this.tools.pulseServer;
@@ -570,7 +923,6 @@ class MordfinPlayer {
                 return;
             }
             this._bindVideo();
-            // Scale preserving aspect ratio & pad to exact even WxH in I420
             const vf = 'scale=' + dim.w + ':' + dim.h + ':force_original_aspect_ratio=decrease,' +
                 'pad=' + dim.w + ':' + dim.h + ':(ow-iw)/2:(oh-ih)/2:black,format=yuv420p';
             args.push('-map', '0:v:0', '-vf', vf, '-pix_fmt', 'yuv420p', '-r', '30', '-f', 'rawvideo', 'pipe:1');
@@ -587,7 +939,6 @@ class MordfinPlayer {
         } else if (needPipeAudio) {
             args.push('-map', '0:a:0?', '-ac', '2', '-ar', '48000', '-f', 's16le', this.audioOnly ? 'pipe:1' : 'pipe:3');
         } else if (this.audioOnly) {
-            // Audio-only with no audio backend available: null sink so playback clock still runs
             args.push('-f', 'null', '-');
         }
 
@@ -626,7 +977,6 @@ class MordfinPlayer {
             }
         }
 
-        // Video frame reader (exact frameBytes chunks -> MGVF triple buffer)
         if (!this.audioOnly && ff.stdout && dim) {
             const frameSize = dim.w * dim.h * 3 / 2;
             const frameBuf = Buffer.allocUnsafe(frameSize);
@@ -666,9 +1016,7 @@ class MordfinPlayer {
 
         let errTail = '';
         if (ff.stderr) {
-            ff.stderr.on('data', (d) => {
-                errTail = (errTail + String(d)).slice(-240);
-            });
+            ff.stderr.on('data', (d) => { errTail = (errTail + String(d)).slice(-240); });
         }
         ff.on('error', (e) => {
             if (this.gen !== myGen) return;
@@ -721,6 +1069,7 @@ class MordfinPlayer {
             durationSec: this.durationSec,
             positionSec: this.positionSec,
             fps: this.fps,
+            videoBackend: this.videoBackend,
             audioBackend: this.audioBackend,
             errorMsg: this.errorMsg,
             tools: this.tools,
@@ -728,4 +1077,4 @@ class MordfinPlayer {
     }
 }
 
-module.exports = { MordfinPlayer, MgvfWriter, probeToolchain, VIDEO_SLOT_ID, MGVF_MAGIC, MGVF_HEADER_BYTES };
+module.exports = { MordfinPlayer, MgvfWriter, WasmVideoStream, probeToolchain, VIDEO_SLOT_ID, MGVF_MAGIC, MGVF_HEADER_BYTES };

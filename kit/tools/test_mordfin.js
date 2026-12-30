@@ -28,6 +28,9 @@ const { MguUplink, StreamBridge, encodeDnsQuery, parseDnsResponse } = require(pa
 const { JellyfinClient, fmtTime, fmtDuration } = require(path.join(ROOT, 'apps', 'mordfin', 'jellyfin'));
 const { SetupServer } = require(path.join(ROOT, 'apps', 'mordfin', 'setup_server'));
 const { MgvfWriter, MordfinPlayer, MGVF_MAGIC, MGVF_HEADER_BYTES } = require(path.join(ROOT, 'apps', 'mordfin', 'player'));
+const { TsH264Demuxer, splitAnnexBNals } = require(path.join(ROOT, 'apps', 'mordfin', 'ts_demux'));
+const { BmwAudioPlayer, SOURCE_ID, SINK_ID } = require(path.join(ROOT, 'apps', 'mordfin', 'bmw_audio'));
+const tinyh264 = require(path.join(ROOT, 'apps', 'mordfin', 'tinyh264_wasm'));
 const { DemoProvider } = require(path.join(ROOT, 'apps', 'mordfin', 'demo'));
 
 let passed = 0;
@@ -407,11 +410,122 @@ function httpJson(port, method, urlPath, bodyObj) {
         dnsSrv.close();
     });
 
-    await test('build: dist/mordfin/source/package.json declares mguInternet: true', () => {
+    await test('ts_demux: parses PAT/PMT/PES and extracts H.264 Annex-B NALUs with PTS', () => {
+        // Build 3 valid 188-byte MPEG-TS packets: PAT (PID 0 -> PMT 0x100), PMT (PID 0x100 -> H.264 0x101), Video PES (PID 0x101)
+        const mkPkt = (pid, pusi, payload) => {
+            const p = Buffer.alloc(188, 0xff);
+            p[0] = 0x47;
+            p[1] = (pusi ? 0x40 : 0x00) | ((pid >> 8) & 0x1f);
+            p[2] = pid & 0xff;
+            p[3] = 0x10; // payload only
+            payload.copy(p, 4);
+            return p;
+        };
+        const pat = Buffer.from([0x00, 0x00, 0xb0, 0x0d, 0x00, 0x01, 0xc1, 0x00, 0x00, 0x00, 0x01, 0xe1, 0x00, 0, 0, 0, 0]);
+        const pmt = Buffer.from([0x00, 0x02, 0xb0, 0x12, 0x00, 0x01, 0xc1, 0x00, 0x00, 0xe1, 0x01, 0xf0, 0x00, 0x1b, 0xe1, 0x01, 0xf0, 0x00, 0, 0, 0, 0]);
+        // Video PES with PTS = 90000 (1000 ms): 0010 000 1 | 00000010 | 1011111 1 | 00100110 | 0000000 1 -> let's encode PTS=90000 cleanly
+        const pts90k = 90000;
+        const ptsBytes = Buffer.from([
+            0x21 | (((pts90k / 1073741824) & 0x07) << 1),
+            ((pts90k >> 22) & 0xff),
+            0x01 | (((pts90k >> 15) & 0x7f) << 1),
+            ((pts90k >> 7) & 0xff),
+            0x01 | ((pts90k & 0x7f) << 1),
+        ]);
+        const nalsRaw = Buffer.from([0, 0, 0, 1, 0x67, 0x42, 0xe0, 0x1e, 0, 0, 1, 0x68, 0xce, 0x3c, 0x80, 0, 0, 0, 1, 0x65, 0x88, 0x84]);
+        const pes = Buffer.concat([Buffer.from([0, 0, 1, 0xe0, 0, 0, 0x80, 0x80, 5]), ptsBytes, nalsRaw]);
+
+        const stream = Buffer.concat([mkPkt(0, true, pat), mkPkt(0x100, true, pmt), mkPkt(0x101, true, pes)]);
+        const aus = [];
+        const demux = new TsH264Demuxer((nals, ptsMs) => aus.push({ nals, ptsMs }));
+        // Feed in tiny uneven chunks to test packet reassembly
+        for (let i = 0; i < stream.length; i += 37) demux.push(stream.slice(i, i + 37));
+        demux.flush();
+
+        assert.strictEqual(demux.pmtPid, 0x100);
+        assert.strictEqual(demux.videoPid, 0x101);
+        assert.strictEqual(aus.length, 1);
+        assert.strictEqual(aus[0].nals.length, 3);
+        assert.strictEqual(aus[0].nals[0][4] & 0x1f, 7); // SPS
+        assert.strictEqual(aus[0].nals[1][4] & 0x1f, 8); // PPS
+        assert.strictEqual(aus[0].nals[2][4] & 0x1f, 5); // IDR
+        assert.strictEqual(aus[0].ptsMs, 0); // first PTS normalized to 0
+        assert.strictEqual(splitAnnexBNals(nalsRaw).length, 3);
+    });
+
+    await test('tinyh264_wasm: instantiates WASM H.264 decoder and allocates/releases cleanly', async () => {
+        const mod = await tinyh264.loadModule();
+        let ready = false;
+        const dec = new tinyh264.TinyH264Decoder(mod, () => { ready = true; });
+        assert(dec.pStorage > 0, 'decoder allocated');
+        // Feed minimal valid Baseline SPS + PPS (no crash)
+        dec.decode(new Uint8Array([0, 0, 0, 1, 0x67, 0x42, 0xc0, 0x0a, 0xd9, 0x0f, 0x88, 0x40]));
+        dec.decode(new Uint8Array([0, 0, 0, 1, 0x68, 0xce, 0x38, 0x80]));
+        dec.release();
+        assert.strictEqual(dec.pStorage, 0);
+        void ready;
+    });
+
+    await test('bmw_audio: SOME/IP CommandControl connect/disconnect + MediaPlayer playFile/pause/resume/stop', async () => {
+        const calls = [];
+        const subs = {};
+        let connectCalls = 0;
+        const mockSignals = {
+            _mockBmwAudio: true,
+            hasNative: () => true,
+            proxy: async (iface) => ({ iface, isAvailable: async () => true, getValue: async () => [{ mainConnectionID: 9, sourceID: SOURCE_ID, sinkID: SINK_ID }] }),
+            on: async (p, name, fn) => { subs[name] = fn; },
+            call: async (p, method, params) => {
+                calls.push({ iface: p.iface, method, params });
+                if (method === 'connect') {
+                    connectCalls++;
+                    if (connectCalls === 1) return { mainConnectionID: 0, amError: 'E_ALREADY_EXISTS' };
+                    return { mainConnectionID: 42, amError: 'E_OK' };
+                }
+                if (method === 'disconnect') return { amError: 'E_OK' };
+                if (method === 'playFile') {
+                    assert(fs.existsSync(params.path), 'audio file exists on disk for mediaengine');
+                    setTimeout(() => { if (subs.currentItemTime) subs.currentItemTime({ elapsed: 1500, total: 60000 }); }, 15);
+                    return { EntError: 'OK' };
+                }
+                return { EntError: 'OK' };
+            },
+        };
+        const mp3Srv = http.createServer((req, res) => {
+            res.writeHead(200, { 'Content-Type': 'audio/mpeg' });
+            res.end(Buffer.alloc(32768, 0xaa));
+        });
+        await new Promise((res) => mp3Srv.listen(0, '127.0.0.1', res));
+        const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'mordfin-bmwa-'));
+        let gotTime = 0;
+        const aud = new BmwAudioPlayer({ log: { info() {}, warn() {}, error() {} }, signals: mockSignals }, null, {
+            tmpDir,
+            onTime: (ms) => { gotTime = ms; },
+        });
+        await aud.playUrl('http://127.0.0.1:' + mp3Srv.address().port + '/audio.mp3', 10, 'mp3');
+        await new Promise((res) => setTimeout(res, 40));
+        assert.strictEqual(gotTime, 11500); // 10s offset + 1500ms elapsed
+        assert(calls.some((c) => c.method === 'disconnect' && c.params.mainConnectionID === 9), 'swept leftover connection');
+        assert(calls.some((c) => c.method === 'playFile'), 'called MediaPlayer.playFile');
+
+        await aud.pause();
+        assert(calls.some((c) => c.method === 'sendButtonEvent' && c.params.button === 'STOP'), 'pause sent STOP');
+        await aud.resume();
+        assert(calls.some((c) => c.method === 'setTime' && c.params.newTimeElapsed === 1500), 'resume sought to paused position');
+        await aud.stop();
+        assert(calls.some((c) => c.method === 'disconnect' && c.params.mainConnectionID === 42), 'stop disconnected AudioManager');
+        mp3Srv.close();
+    });
+
+    await test('build: dist/mordfin declares mguInternet: true and BMW MediaPlayer/CommandControl signals', () => {
         const pkgFile = path.join(ROOT, 'dist', 'mordfin', 'source', 'package.json');
+        const manFile = path.join(ROOT, 'dist', 'mordfin', 'source', 'manifest.json');
         if (!fs.existsSync(pkgFile)) return;
         const pkg = JSON.parse(fs.readFileSync(pkgFile, 'utf8'));
         assert.strictEqual(pkg.mguInternet, true, 'package.json must have mguInternet: true for mgu-uplink');
+        const man = JSON.parse(fs.readFileSync(manFile, 'utf8'));
+        assert(man.proxies['org.genivi.am.commandinterface.CommandControl'], 'CommandControl in manifest.json');
+        assert(man.proxies['de.bmw.infotainment.entertainment.mediaplayer.MediaPlayer'], 'MediaPlayer in manifest.json');
     });
 
     await test('formatters: fmtTime and fmtDuration', () => {

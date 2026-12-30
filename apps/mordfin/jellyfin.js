@@ -20,7 +20,7 @@ const { normalizeServerUrl } = require('./config');
 const { MguUplink } = require('./uplink');
 
 const CLIENT_NAME = 'Mordfin';
-const CLIENT_VERSION = '1.0.1';
+const CLIENT_VERSION = '1.1.0';
 const DEVICE_NAME = 'BMW MGU';
 const TICKS_PER_SEC = 10000000;
 
@@ -410,6 +410,57 @@ class JellyfinClient {
             api_key: tok,
         };
         return base + '/Videos/' + id + '/stream.mp4?' + querystring.stringify(cleanQuery(vq));
+    }
+
+    /** Universal MP3 audio stream URL for BMW native MediaPlayer (works for Music, Movies, and Episodes). */
+    audioMp3Url(item, startSec) {
+        const base = normalizeServerUrl(this.cfg.data.serverUrl);
+        const tok = this.cfg.data.accessToken;
+        if (!base || !item || !item.Id) return '';
+        const id = encodeURIComponent(item.Id);
+        const startTicks = startSec > 1 ? Math.floor(startSec * TICKS_PER_SEC) : 0;
+        const aq = {
+            AudioCodec: 'mp3',
+            AudioBitRate: 160000,
+            AudioChannels: 2,
+            AudioSampleRate: 48000,
+            StartTimeTicks: startTicks || undefined,
+            DeviceId: this.cfg.data.deviceId,
+            api_key: tok,
+        };
+        return base + '/Audio/' + id + '/stream.mp3?' + querystring.stringify(cleanQuery(aq));
+    }
+
+    /** MPEG-TS H.264 Constrained Baseline stream URL for the built-in TinyH264 WASM decoder. */
+    wasmVideoTsUrl(item, opts) {
+        opts = opts || {};
+        const base = normalizeServerUrl(this.cfg.data.serverUrl);
+        const tok = this.cfg.data.accessToken;
+        if (!base || !item || !item.Id) return '';
+        const id = encodeURIComponent(item.Id);
+        const startTicks = opts.startSec > 1 ? Math.floor(opts.startSec * TICKS_PER_SEC) : 0;
+        const q = opts.quality || '720p';
+        // Tune resolution for Apollo Lake Node 8 WASM decode speed; mgu-render GLES2 scales cleanly to full screen
+        const dim = (q === '360p' || q === '480p') ? { w: 480, h: 270, br: 900000 }
+            : { w: 640, h: 360, br: 1400000 };
+        const vq = {
+            VideoCodec: 'h264',
+            Profile: 'baseline',
+            Level: '31',
+            MaxRefFrames: 2,
+            MaxWidth: dim.w,
+            MaxHeight: dim.h,
+            Framerate: 24,
+            VideoBitRate: Math.min(parseInt(opts.maxBitrate, 10) || dim.br, dim.br),
+            AudioCodec: 'mp3',
+            AudioBitRate: 64000,
+            AudioChannels: 2,
+            CopyTimestamps: 'false',
+            StartTimeTicks: startTicks || undefined,
+            DeviceId: this.cfg.data.deviceId,
+            api_key: tok,
+        };
+        return base + '/Videos/' + id + '/stream.ts?' + querystring.stringify(cleanQuery(vq));
     }
 
     imageUrl(itemId, imageType, maxW, maxH) {
