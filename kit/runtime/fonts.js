@@ -29,6 +29,7 @@ function get(name, size, text) {
     // Shared supplemental atlases avoid duplicating glyphs in every numeric size.
     if (text && /[\u1100-\u11ff\u3130-\u318f\ua960-\ua97f\uac00-\ud7ff]/.test(text)) name = 'korean';
     else if (text && /[\u3000-\u9fff\uff00-\uffef]/.test(text)) name = 'cjk';
+    else if (text && /[\u0590-\u05ff]/.test(text)) name = 'hebrew';
     else if (text && /[\u0400-\u04ff]/.test(text)) name = 'cyrillic';
     const fam = family(name) || family('label');
     if (!fam) return null;
@@ -85,10 +86,122 @@ function piece(f, cp) {
 /** Whether a family's atlas is there (get() falls back to 'label' for one that isn't). */
 function has(name) { return !!family(name); }
 
+const HEBREW_RE = /[\u0590-\u05ff]/;
+const NIQQUD_RE = /[\u0591-\u05bd\u05bf\u05c1\u05c2\u05c4\u05c5\u05c7]/g;
+const MIRROR = { '(': ')', ')': '(', '[': ']', ']': '[', '{': '}', '}': '{', '<': '>', '>': '<' };
+
+function mirrorStr(s) {
+    let out = '';
+    for (let i = 0; i < s.length; i++) out += MIRROR[s[i]] || s[i];
+    return out;
+}
+
+function revRtl(s) {
+    const arr = Array.from(s);
+    arr.reverse();
+    for (let i = 0; i < arr.length; i++) {
+        if (MIRROR[arr[i]]) arr[i] = MIRROR[arr[i]];
+    }
+    return arr.join('');
+}
+
+/**
+ * Lightweight BiDi visual reordering for Hebrew + mixed LTR (English/numbers/timecodes).
+ * Fast-paths strings without Hebrew characters so non-RTL apps have zero overhead.
+ */
+function visualText(str) {
+    const raw = String(str == null ? '' : str);
+    if (!HEBREW_RE.test(raw)) return raw;
+    const s = raw.replace(NIQQUD_RE, '');
+
+    // Determine paragraph base direction from first strong character
+    let baseRtl = true;
+    for (let i = 0; i < s.length; i++) {
+        const c = s.charCodeAt(i);
+        if (c >= 0x0590 && c <= 0x05ff) { baseRtl = true; break; }
+        if ((c >= 65 && c <= 90) || (c >= 97 && c <= 122)) { baseRtl = false; break; }
+    }
+
+    // Tokenize into rtl, ltr (Latin/digits + internal :./-+%), and neutral runs
+    const runs = [];
+    let i = 0;
+    while (i < s.length) {
+        const c = s.charCodeAt(i);
+        if (c >= 0x0590 && c <= 0x05ff) {
+            let j = i + 1;
+            while (j < s.length && s.charCodeAt(j) >= 0x0590 && s.charCodeAt(j) <= 0x05ff) j++;
+            runs.push({ t: 'R', v: s.slice(i, j) });
+            i = j;
+        } else if ((c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57)) {
+            let j = i + 1;
+            while (j < s.length) {
+                const ch = s[j];
+                const cc = s.charCodeAt(j);
+                const isAlnum = (cc >= 65 && cc <= 90) || (cc >= 97 && cc <= 122) || (cc >= 48 && cc <= 57);
+                if (isAlnum) { j++; continue; }
+                // Keep punctuation like S1E2, 1:30, 10.5, 50%, v1-2 inside the LTR run if followed by alnum or %
+                if ((ch === ':' || ch === '.' || ch === '/' || ch === '-' || ch === '_' || ch === '+') && j + 1 < s.length) {
+                    const nc = s.charCodeAt(j + 1);
+                    if ((nc >= 65 && nc <= 90) || (nc >= 97 && nc <= 122) || (nc >= 48 && nc <= 57)) { j++; continue; }
+                }
+                if (ch === '%') { j++; continue; }
+                break;
+            }
+            runs.push({ t: 'L', v: s.slice(i, j) });
+            i = j;
+        } else {
+            let j = i + 1;
+            while (j < s.length) {
+                const cc = s.charCodeAt(j);
+                if ((cc >= 0x0590 && cc <= 0x05ff) || (cc >= 65 && cc <= 90) || (cc >= 97 && cc <= 122) || (cc >= 48 && cc <= 57)) break;
+                j++;
+            }
+            runs.push({ t: 'N', v: s.slice(i, j) });
+            i = j;
+        }
+    }
+
+    // Merge spaces/punctuation between two adjacent RTL runs into one RTL run
+    const merged = [];
+    for (let k = 0; k < runs.length; k++) {
+        const r = runs[k];
+        if (r.t === 'N' && merged.length && merged[merged.length - 1].t === 'R' && k + 1 < runs.length && runs[k + 1].t === 'R') {
+            merged[merged.length - 1].v += r.v + runs[k + 1].v;
+            k++;
+        } else if (r.t === 'N' && merged.length && merged[merged.length - 1].t === 'L' && k + 1 < runs.length && runs[k + 1].t === 'L' && /^[ ]+$/.test(r.v)) {
+            merged[merged.length - 1].v += r.v + runs[k + 1].v;
+            k++;
+        } else {
+            merged.push({ t: r.t, v: r.v });
+        }
+    }
+
+    if (baseRtl) {
+        let out = '';
+        for (let k = merged.length - 1; k >= 0; k--) {
+            const r = merged[k];
+            if (r.t === 'R') out += revRtl(r.v);
+            else if (r.t === 'N') out += revRtl(r.v);
+            else out += r.v;
+        }
+        return out;
+    }
+
+    // LTR paragraph with embedded Hebrew phrases: keep run order LTR, reverse each Hebrew span
+    let out = '';
+    for (let k = 0; k < merged.length; k++) {
+        const r = merged[k];
+        if (r.t === 'R') out += revRtl(r.v);
+        else out += r.v;
+    }
+    return out;
+}
+
 function measure(f, s) {
+    const vs = visualText(s);
     let w = 0;
-    for (const ch of s) { const g = f.glyphs[ch.codePointAt(0)] || f.glyphs[63]; if (g) w += g[6]; }
+    for (const ch of vs) { const g = f.glyphs[ch.codePointAt(0)] || f.glyphs[63]; if (g) w += g[6]; }
     return w;
 }
 
-module.exports = { get, has, measure, piece, PIECE_H };
+module.exports = { get, has, measure, piece, visualText, PIECE_H };

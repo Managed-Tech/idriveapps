@@ -497,7 +497,8 @@ class Canvas {
      */
     text(str, x, y, size, c, opts) {
         opts = opts || {};
-        const s = opts.literal ? String(str) : t(str);
+        const raw = opts.literal ? String(str) : t(str);
+        const s = fonts.visualText ? fonts.visualText(raw) : raw;
         const f = fonts.get(opts.font || 'label', size, s);
         if (!f) return 0;
         c = rgba(c);

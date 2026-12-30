@@ -22,20 +22,36 @@ const ROWS_UPPER = [
     ['A', 'S', 'D', 'F', 'G', 'H', 'J', 'K', 'L', '[', ']', '!'],
     ['SHIFT', 'Z', 'X', 'C', 'V', 'B', 'N', 'M', 'SPACE', 'BKSP'],
 ];
+const ROWS_HEBREW = [
+    ['1', '2', '3', '4', '5', '6', '7', '8', '9', '0', '-', '"'],
+    ['/', '׳', 'ק', 'ר', 'א', 'ט', 'ו', 'ן', 'ם', 'פ', ':', '.'],
+    ['ש', 'ד', 'ג', 'כ', 'ע', 'י', 'ח', 'ל', 'ך', 'ף', ',', '?'],
+    ['LANG', 'ז', 'ס', 'ב', 'ה', 'נ', 'מ', 'צ', 'ת', 'ץ', 'SPACE', 'BKSP'],
+];
 const URL_SHORTCUTS = ['http://', 'https://', '192.168.', ':8096', '.local', '.com'];
 
 function keyboardSheet(opts) {
     opts = opts || {};
     let value = String(opts.initial || '');
     let shift = false;
+    let lang = (!opts.mask && opts.mode !== 'url' && opts.initialLang === 'he') ? 'he' : 'en';
     let focus = 0;
     let controller = false;
     const isUrl = opts.mode === 'url';
     const mask = !!opts.mask;
+    const allowHebrew = !isUrl && !mask;
+
+    function currentRows() {
+        if (lang === 'he') return ROWS_HEBREW;
+        const base = shift ? ROWS_UPPER : ROWS_LOWER;
+        if (!allowHebrew) return base;
+        // Include LANG toggle key in bottom row for English <-> Hebrew switching
+        return base.slice(0, 3).concat([['LANG'].concat(base[3])]);
+    }
 
     function flatKeys() {
         const list = [];
-        const rows = shift ? ROWS_UPPER : ROWS_LOWER;
+        const rows = currentRows();
         if (isUrl) {
             URL_SHORTCUTS.forEach((sc) => list.push({ type: 'shortcut', label: sc, val: sc }));
         }
@@ -55,6 +71,7 @@ function keyboardSheet(opts) {
             return null;
         }
         if (it.type === 'key') {
+            if (it.val === 'LANG') { lang = (lang === 'he' ? 'en' : 'he'); shift = false; return null; }
             if (it.val === 'SHIFT') { shift = !shift; return null; }
             if (it.val === 'BKSP') { value = value.slice(0, -1); return null; }
             if (it.val === 'SPACE') { value += ' '; return null; }
@@ -109,12 +126,12 @@ function keyboardSheet(opts) {
             }
 
             // Key grid (4 rows)
-            const rows = shift ? ROWS_UPPER : ROWS_LOWER;
+            const rows = currentRows();
             const keyH = isUrl ? 54 : 62;
             const gapX = 8, gapY = 8;
             rows.forEach((row) => {
-                // Compute weighted widths (SHIFT/SPACE/BKSP slightly wider)
-                const weights = row.map((k) => (k === 'SPACE' ? 2.2 : (k === 'SHIFT' || k === 'BKSP') ? 1.5 : 1));
+                // Compute weighted widths (SHIFT/SPACE/BKSP/LANG slightly wider)
+                const weights = row.map((k) => (k === 'SPACE' ? 2.0 : (k === 'SHIFT' || k === 'BKSP' || k === 'LANG') ? 1.4 : 1));
                 const sumW = weights.reduce((a, b) => a + b, 0);
                 const availW = boxW - gapX * (row.length - 1);
                 let kx = boxX;
@@ -122,12 +139,12 @@ function keyboardSheet(opts) {
                     const kw = availW * (weights[ci] / sumW);
                     const on = controller && idx === focus;
                     const myIdx = idx++;
-                    const isSpecial = k === 'SHIFT' || k === 'BKSP' || k === 'SPACE';
-                    const activeShift = k === 'SHIFT' && shift;
+                    const isSpecial = k === 'SHIFT' || k === 'BKSP' || k === 'SPACE' || k === 'LANG';
+                    const activeShift = (k === 'SHIFT' && shift) || (k === 'LANG' && lang === 'he');
                     const bg = on ? withAlpha(S, 0.38) : activeShift ? withAlpha('#00a4dc', 0.32) : isSpecial ? withAlpha('#ffffff', 0.1) : withAlpha('#ffffff', 0.06);
                     r.roundRect(kx, curY, kw, keyH, 10, bg);
                     r.strokeRoundRect(kx, curY, kw, keyH, 10, on ? 2.5 : 1, on ? '#ffffff' : activeShift ? '#00a4dc' : withAlpha('#ffffff', 0.14));
-                    const disp = k === 'SHIFT' ? (shift ? 'ABC' : 'SYM') : k === 'BKSP' ? 'DEL' : k === 'SPACE' ? 'SPACE' : k;
+                    const disp = k === 'LANG' ? (lang === 'he' ? 'EN' : 'עב') : k === 'SHIFT' ? (shift ? 'ABC' : 'SYM') : k === 'BKSP' ? 'DEL' : k === 'SPACE' ? 'SPACE' : k;
                     r.text(disp, kx + kw / 2, curY + keyH / 2 + 9, isSpecial ? 20 : 25, t.text, { align: 'center', font: 'bold', literal: true });
                     targets.push({ x: kx, y: curY, w: kw, h: keyH, act: () => { focus = myIdx; return applyItem(keys[myIdx]); } });
                     kx += kw + gapX;

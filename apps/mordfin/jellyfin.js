@@ -442,6 +442,9 @@ class JellyfinClient {
             AudioBitRate: 192000,
             AudioChannels: 2,
             AudioSampleRate: 48000,
+            AudioStreamIndex: opts.audioStreamIndex != null ? opts.audioStreamIndex : undefined,
+            SubtitleStreamIndex: opts.subtitleStreamIndex != null ? opts.subtitleStreamIndex : undefined,
+            SubtitleMethod: opts.subtitleStreamIndex != null ? 'Encode' : undefined,
             CopyTimestamps: 'false',
             StartTimeTicks: startTicks || undefined,
             DeviceId: this.cfg.data.deviceId,
@@ -450,8 +453,9 @@ class JellyfinClient {
         return base + '/Videos/' + id + '/stream.mp4?' + querystring.stringify(cleanQuery(vq));
     }
 
-    /** Universal MP3 audio stream URL for BMW native MediaPlayer (works for Music, Movies, and Episodes). */
-    audioMp3Url(item, startSec, playSessionId) {
+    /** Universal CBR MP3 audio stream URL for BMW native MediaPlayer (works for Music, Movies, and Episodes). */
+    audioMp3Url(item, startSec, playSessionId, opts) {
+        opts = opts || {};
         const base = normalizeServerUrl(this.cfg.data.serverUrl);
         const tok = this.cfg.data.accessToken;
         if (!base || !item || !item.Id) return '';
@@ -467,6 +471,8 @@ class JellyfinClient {
             AudioBitRate: 128000,
             AudioChannels: 2,
             AudioSampleRate: 48000,
+            EnableAudioVbrEncoding: 'false',
+            AudioStreamIndex: opts.audioStreamIndex != null ? opts.audioStreamIndex : undefined,
             StartTimeTicks: startTicks || undefined,
             DeviceId: this.cfg.data.deviceId,
             api_key: tok,
@@ -503,6 +509,8 @@ class JellyfinClient {
             AudioCodec: 'mp3',
             AudioBitRate: 64000,
             AudioChannels: 2,
+            SubtitleStreamIndex: opts.subtitleStreamIndex != null ? opts.subtitleStreamIndex : undefined,
+            SubtitleMethod: opts.subtitleStreamIndex != null ? 'Encode' : undefined,
             CopyTimestamps: 'false',
             StartTimeTicks: startTicks || undefined,
             DeviceId: this.cfg.data.deviceId,

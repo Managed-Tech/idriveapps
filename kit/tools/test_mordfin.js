@@ -16,6 +16,7 @@ const path = require('path');
 
 const ROOT = path.resolve(__dirname, '..', '..');
 const { Canvas } = require(path.join(ROOT, 'kit', 'runtime', 'canvas'));
+const fonts = require(path.join(ROOT, 'kit', 'runtime', 'fonts'));
 const rec = require(path.join(ROOT, 'kit', 'runtime', 'record'));
 const { RenderClient } = require(path.join(ROOT, 'kit', 'runtime', 'renderd'));
 
@@ -29,7 +30,8 @@ const { JellyfinClient, fmtTime, fmtDuration } = require(path.join(ROOT, 'apps',
 const { SetupServer } = require(path.join(ROOT, 'apps', 'mordfin', 'setup_server'));
 const { MgvfWriter, MordfinPlayer, MGVF_MAGIC, MGVF_HEADER_BYTES } = require(path.join(ROOT, 'apps', 'mordfin', 'player'));
 const { TsH264Demuxer, splitAnnexBNals } = require(path.join(ROOT, 'apps', 'mordfin', 'ts_demux'));
-const { BmwAudioPlayer, SOURCE_ID, SINK_ID } = require(path.join(ROOT, 'apps', 'mordfin', 'bmw_audio'));
+const { BmwAudioPlayer, Mp3FrameChunker, SOURCE_ID, SINK_ID } = require(path.join(ROOT, 'apps', 'mordfin', 'bmw_audio'));
+const { pickStreamIndices, tr } = require(path.join(ROOT, 'apps', 'mordfin', 'he'));
 const tinyh264 = require(path.join(ROOT, 'apps', 'mordfin', 'tinyh264_wasm'));
 const { DemoProvider } = require(path.join(ROOT, 'apps', 'mordfin', 'demo'));
 
@@ -559,6 +561,7 @@ function httpJson(port, method, urlPath, bodyObj) {
         assert.strictEqual(uA2.Static, 'false');
         assert.strictEqual(uA2.Context, 'Streaming');
         assert.strictEqual(uA2.MediaSourceId, 'ms1');
+        assert.strictEqual(uA2.EnableAudioVbrEncoding, 'false');
         assert.strictEqual(uA2.StartTimeTicks, String(120 * 10000000));
         assert.strictEqual(uV2.Static, 'false');
         assert.strictEqual(uV2.StartTimeTicks, String(120 * 10000000));
@@ -607,11 +610,12 @@ function httpJson(port, method, urlPath, bodyObj) {
         player.seekTo(300);
         await new Promise((r) => setTimeout(r, 320));
 
-        // Now simulate MediaPlayer reporting full remaining duration (960s) on the downloaded MP3 -> seekBy(+30) uses fast hardware setTime!
+        // Now simulate a 960s closed chunk active -> seekBy(+30) uses fast hardware setTime!
+        if (player.bmwAudio.activeChunk) player.bmwAudio.activeChunk.durMs = 960000;
         if (subs.currentItemTime) subs.currentItemTime({ elapsed: 2000, total: 960000 });
         const connectsBeforeFast = connectCount;
         player.seekBy(30);
-        await new Promise((r) => setTimeout(r, 100));
+        await new Promise((r) => setTimeout(r, 120));
 
         const audioReqs = reqs.filter((r) => r.pathname.indexOf('/Audio/ep1/stream.mp3') === 0);
         const videoReqs = reqs.filter((r) => r.pathname.indexOf('/Videos/ep1/stream.ts') === 0);
@@ -651,52 +655,126 @@ function httpJson(port, method, urlPath, bodyObj) {
         mockJf.close();
     });
 
-    await test('bmw_audio: recovers seamlessly from 30s open-time EOF when file grew after playFile()', async () => {
+    await test('bmw_audio: closed CBR MP3 frame chunker strips ID3/Xing & seamlessly hands off Chunk 0 -> Chunk 1', async () => {
+        // Build valid 128 kbps 48 kHz MPEG-1 Layer III frames (384 bytes each, 24.0 ms each):
+        // Header: 0xFF 0xFB 0x94 0x00 -> MPEG1, Layer III, 128kbps (idx 9), 48kHz (idx 1), pad 0
+        const mkFrame = (fill, tag) => {
+            const b = Buffer.alloc(384, fill);
+            b[0] = 0xff; b[1] = 0xfb; b[2] = 0x94; b[3] = 0x00;
+            if (tag) Buffer.from(tag, 'ascii').copy(b, 36);
+            return b;
+        };
+        const id3 = Buffer.from([0x49, 0x44, 0x33, 3, 0, 0, 0, 0, 0, 10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        const frames = [id3, mkFrame(0x00, 'Xing')]; // leading ID3 + broken Xing frame must be stripped!
+        for (let i = 0; i < 120; i++) frames.push(mkFrame(0x11 + (i % 10))); // 120 * 24ms = 2880ms
+        const mp3Stream = Buffer.concat(frames);
+
+        const mp3Srv = http.createServer((req, res) => {
+            res.writeHead(200, { 'Content-Type': 'audio/mpeg' });
+            res.end(mp3Stream);
+        });
+        await new Promise((res) => mp3Srv.listen(0, '127.0.0.1', res));
+
         const subs = {};
-        let playFileCount = 0;
-        let setTimeTarget = 0;
+        const playedPaths = [];
         let endedFired = false;
         const mockSignals = {
             _mockBmwAudio: true,
             hasNative: () => true,
-            proxy: async (iface) => ({ iface, isAvailable: async () => true, getValue: async () => [] }),
+            proxy: async (iface) => ({
+                iface,
+                isAvailable: async () => true,
+                getValue: async () => [{ mainConnectionID: 55, sourceID: SOURCE_ID, sinkID: SINK_ID, connectionState: 'CS_CONNECTED' }],
+            }),
             on: async (p, name, fn) => { subs[name] = fn; },
             call: async (p, method, params) => {
                 if (method === 'connect') return { mainConnectionID: 55, amError: 'E_OK' };
                 if (method === 'disconnect') return { amError: 'E_OK' };
                 if (method === 'playFile') {
-                    playFileCount++;
-                    setTimeout(() => { if (subs.currentItemTime) subs.currentItemTime({ elapsed: 500, total: 1200000 }); }, 15);
+                    playedPaths.push(params.path);
+                    assert(fs.existsSync(params.path), 'closed chunk must exist on disk');
+                    const bytes = fs.readFileSync(params.path);
+                    // First frame must start with 0xFF 0xFB and NOT contain 'Xing'
+                    assert.strictEqual(bytes[0], 0xff);
+                    assert.strictEqual(bytes[1], 0xfb);
+                    assert.strictEqual(bytes.indexOf(Buffer.from('Xing')), -1, 'Xing header must be stripped');
                     return { EntError: 'OK' };
                 }
-                if (method === 'setTime') { setTimeTarget = params.newTimeElapsed; return { EntError: 'OK' }; }
                 return { EntError: 'OK' };
             },
         };
-        const mp3Srv = http.createServer((req, res) => {
-            res.writeHead(200, { 'Content-Type': 'audio/mpeg' });
-            res.end(Buffer.alloc(65536, 0xcc));
-        });
-        await new Promise((res) => mp3Srv.listen(0, '127.0.0.1', res));
-        const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'mordfin-eof-'));
+        const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'mordfin-chk-'));
         const aud = new BmwAudioPlayer({ log: { info() {}, warn() {}, error() {} }, signals: mockSignals }, null, {
             tmpDir,
+            firstChunkMs: 1200, // 50 frames = 1200ms in chunk 0, remaining 70 frames = 1680ms in chunk 1
+            nextChunkMs: 600000,
             onEnded: () => { endedFired = true; },
         });
-        await aud.playUrl('http://127.0.0.1:' + mp3Srv.address().port + '/ep.mp3', 0, 'mp3', 1260);
-        // Simulate file opened at 512 KiB (~30s), then finished downloading at 10 MiB before 30s elapsed
-        aud.openedBytes = 512 * 1024;
-        aud.dlBytes = 10 * 1024 * 1024;
-        aud.dlDone = true;
-        aud.elapsedMs = 30000;
-        subs.playerState('PLAYER_STATE_STOPPED');
+        await aud.playUrl('http://127.0.0.1:' + mp3Srv.address().port + '/ep.mp3', 0, 'mp3');
+        assert.strictEqual(playedPaths.length, 1, 'chunk 0 started playing');
+        assert.strictEqual(aud.readyChunks.length, 1, 'chunk 1 closed and queued in background');
+
+        // Chunk 0 reaches end -> seamlessly hands off to Chunk 1 (must NOT fire onEnded!)
+        subs.currentItemTime({ elapsed: 1100, total: 1200 });
         await new Promise((r) => setTimeout(r, 120));
-        assert.strictEqual(endedFired, false, 'must NOT fire onEnded() on open-time EOF when file grew');
-        assert.strictEqual(playFileCount, 2, 'must reopen full file via playFile()');
-        assert.strictEqual(setTimeTarget, 30000, 'must seek reopened file to 30000ms');
-        assert.strictEqual(aud.openedBytes, 10 * 1024 * 1024, 'openedBytes updated to full file size');
+        assert.strictEqual(endedFired, false, 'must NOT fire onEnded when Chunk 1 is queued');
+        assert.strictEqual(playedPaths.length, 2, 'must hand off cleanly to Chunk 1');
+        assert.strictEqual(aud.activeChunk.index, 1);
+        assert.strictEqual(aud.activeChunk.startOffsetMs, 1200);
+
+        // Chunk 1 finishes -> now genuinely calls onEnded()
+        aud.playStartedAt = Date.now() - 2000;
+        aud.elapsedMs = 1600;
+        subs.playerState('PLAYER_STATE_STOPPED');
+        await new Promise((r) => setTimeout(r, 80));
+        assert.strictEqual(endedFired, true, 'must fire onEnded once final chunk finishes');
+
         await aud.stop();
         mp3Srv.close();
+    });
+
+    await test('hebrew: baked Heebo font atlas, BiDi RTL visual reordering, UI translations, stream selection', () => {
+        // 1. Font atlas auto-selects 'hebrew' for Hebrew strings and contains all Hebrew letters
+        const f = fonts.get('label', 24, 'פאודה');
+        assert(f && f.family === 'hebrew', 'must select hebrew font atlas');
+        assert(f.glyphs[0x05d0], 'alef glyph present');
+        assert(f.glyphs[0x05ea], 'tav glyph present');
+        assert(fonts.measure(f, 'שלום עולם') > 40, 'Hebrew text width > 0');
+
+        // 2. BiDi visual reordering: pure Hebrew, multi-word Hebrew, mixed Hebrew + episode tag
+        assert.strictEqual(fonts.visualText('שלום'), 'םולש');
+        assert.strictEqual(fonts.visualText('החברים של נאור'), 'רואנ לש םירבחה');
+        assert.strictEqual(fonts.visualText('פאודה · S1E2'), 'S1E2 · הדואפ');
+        assert.strictEqual(fonts.visualText('Playing: פאודה'), 'Playing: הדואפ');
+        assert.strictEqual(fonts.visualText('Plain English 123'), 'Plain English 123');
+
+        // 3. Software Canvas renders non-blank Hebrew pixels
+        const cv = new Canvas(200, 50).clear('#000000');
+        const tw = cv.text('שלום', 20, 36, 28, '#ffffff');
+        assert(tw > 20, 'drawn Hebrew width > 20');
+        let lit = 0;
+        for (let i = 0; i < cv.d.length; i += 4) if (cv.d[i] > 20) lit++;
+        assert(lit > 50, 'Hebrew glyphs rasterized into Canvas pixels');
+
+        // 4. Hebrew UI dictionary & Jellyfin audio/subtitle track selector
+        assert.strictEqual(tr('he', 'Full Screen'), 'מסך מלא');
+        assert.strictEqual(tr('en', 'Full Screen'), 'Full Screen');
+        const sampleItem = {
+            Id: 'm9',
+            MediaSources: [{
+                Id: 'ms9',
+                MediaStreams: [
+                    { Type: 'Video', Index: 0 },
+                    { Type: 'Audio', Index: 1, Language: 'eng' },
+                    { Type: 'Audio', Index: 2, Language: 'heb' },
+                    { Type: 'Subtitle', Index: 3, Language: 'eng', IsTextSubtitleStream: true },
+                    { Type: 'Subtitle', Index: 4, Language: 'heb', IsTextSubtitleStream: true },
+                ],
+            }],
+        };
+        const picked = pickStreamIndices(sampleItem, 'heb', 'heb');
+        assert.strictEqual(picked.audioStreamIndex, 2);
+        assert.strictEqual(picked.subtitleStreamIndex, 4);
     });
 
     await test('build: dist/mordfin declares mguInternet: true and BMW MediaPlayer/CommandControl signals', () => {
