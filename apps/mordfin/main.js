@@ -150,10 +150,11 @@ mgu.run({
             searchLoading: false,
             searchScroll: 0,
 
-            // Player OSD state
+            // Player OSD & fullscreen state
             osdVisible: true,
             osdAt: Date.now(),
             showQueue: false,
+            fullscreen: false,
 
             // Connect / Auth state
             manualUrl: cfg.data.serverUrl || '',
@@ -472,12 +473,14 @@ mgu.run({
         /* ---------------- Wire Kit Events & Buttons ---------------- */
         ctx.onTab((i) => {
             page = i;
+            if (page !== 3) state.fullscreen = false;
             if (page === 3) { state.osdVisible = true; state.osdAt = Date.now(); }
             kick();
         });
         ['BTN_PLAY', 'BTN_BACK'].forEach((b) => ctx.hideButton(b));
 
         ui.onClick('BTN_PAGE', () => {
+            state.fullscreen = false;
             page = (page + 1) % PAGES.length;
             kick();
         });
@@ -487,6 +490,7 @@ mgu.run({
             kick();
         });
         ui.onClick('BTN_BACK', () => {
+            if (state.fullscreen) { state.fullscreen = false; state.osdVisible = true; state.osdAt = Date.now(); kick(); return; }
             if (page === 1 && libGoBack()) return;
             if (page === 3) { page = 0; kick(); }
         });
@@ -891,12 +895,53 @@ mgu.run({
             if (hasMini) drawMiniPlayerBar(cv, t, 44 + panelH + 8);
         }
 
+        function videoScaleMode() {
+            const m = settings.get('videoScale');
+            return (m === 'fill' || m === 'zoom') ? m : 'fit';
+        }
+
+        function cycleVideoScale() {
+            const cur = videoScaleMode();
+            const next = cur === 'fit' ? 'zoom' : cur === 'zoom' ? 'fill' : 'fit';
+            settings.set('videoScale', next, 'user');
+            state.osdAt = Date.now();
+            kick();
+        }
+
+        /** Draw hardware video into (vx, vy, vw, vh) with Fit, Zoom (mild crop), or Fill (full edge-to-edge crop). */
+        function drawScaledVideo(cv, slotId, vx, vy, vw, vh, radius, videoW, videoH, mode) {
+            if (mode === 'fit') {
+                cv.video(slotId, vx, vy, vw, vh, radius);
+                return;
+            }
+            const va = (videoW > 0 && videoH > 0) ? (videoW / videoH) : (16 / 9);
+            const sa = vw / Math.max(1, vh);
+            let bw, bh;
+            if (sa > va) {
+                // Wide screen (BMW iDrive 7/8): scale up width so video crops top & bottom equally
+                const fitW = vh * va;
+                bw = mode === 'fill' ? vw : (fitW + (vw - fitW) * 0.55);
+                bh = bw / va;
+            } else {
+                // Tall viewport / ultra-wide video: scale up height so video crops left & right equally
+                const fitH = vw / va;
+                bh = mode === 'fill' ? vh : (fitH + (vh - fitH) * 0.55);
+                bw = bh * va;
+            }
+            const bx = vx + (vw - bw) / 2;
+            const by = vy + (vh - bh) / 2;
+            cv.clip(vx, vy, vw, vh);
+            cv.video(slotId, bx, by, bw, bh, 0);
+            cv.noclip();
+        }
+
         /* ---------------- Tab 3: Player (Video + Audio / Driving Mode) ---------------- */
         function drawPlayer(cv, t) {
             const p = player.snapshot();
             const fullH = 468 + ex;
 
             if (!p.item || p.state === 'idle') {
+                state.fullscreen = false;
                 G.panel(cv, t, 24, 44, 1552, fullH, 'Now Playing');
                 cv.text('Nothing playing right now', 800, 220, 32, t.text, { align: 'center', font: 'bold' });
                 cv.text('Pick a movie, episode, or album from Home or Library', 800, 260, 21, t.dim, { align: 'center' });
@@ -908,24 +953,43 @@ mgu.run({
             }
 
             const isVideoView = !p.audioOnly && player.isVideoItem(p.item);
+            if (!isVideoView || state.showQueue) state.fullscreen = false;
+
             if (isVideoView && !state.showQueue) {
-                // Auto-hide OSD after 6 s while actively playing real video
-                if (p.state === 'playing' && p.hasVideoFrame && state.osdVisible && Date.now() - state.osdAt > 6000) {
+                const isFs = !!state.fullscreen;
+                const scaleMode = videoScaleMode();
+                // Auto-hide OSD after 5 s while actively playing real video
+                if (p.state === 'playing' && p.hasVideoFrame && state.osdVisible && Date.now() - state.osdAt > 5000) {
                     state.osdVisible = false;
                 }
 
-                // Cinema surface covering entire content area
-                const vx = 24, vy = 44, vw = 1552, vh = fullH;
-                cv.roundRect(vx, vy, vw, vh, 12, '#000000');
+                // Cinema surface: edge-to-edge full GPU surface in Fullscreen mode, or framed player area normally
+                const vx = isFs ? 0 : 24;
+                const vy = isFs ? 0 : 44;
+                const vw = isFs ? 1600 : 1552;
+                const vh = isFs ? (520 + ex) : fullH;
+                const rad = isFs ? 0 : 12;
 
-                if (p.videoBound && p.hasVideoFrame) {
-                    // Hardware GLES2 YUV->RGB video composition via mgu-render!
-                    cv.video(VIDEO_SLOT_ID, vx, vy, vw, vh, 12);
+                if (isFs && cv.surface) {
+                    const sf = cv.surface;
+                    cv.xf(1, 0, 0);
+                    cv.fillRect(sf.x, sf.y, sf.w, sf.h, '#000000');
+                    if (p.videoBound && p.hasVideoFrame) {
+                        drawScaledVideo(cv, VIDEO_SLOT_ID, sf.x, sf.y, sf.w, sf.h, 0, p.videoW, p.videoH, scaleMode);
+                    }
+                    cv.xf();
                 } else {
+                    cv.roundRect(vx, vy, vw, vh, rad, '#000000');
+                    if (p.videoBound && p.hasVideoFrame) {
+                        drawScaledVideo(cv, VIDEO_SLOT_ID, vx, vy, vw, vh, rad, p.videoW, p.videoH, scaleMode);
+                    }
+                }
+
+                if (!(p.videoBound && p.hasVideoFrame)) {
                     // Loading or Demo Cinema Preview stage
                     const glow = itemAccent(p.item);
-                    cv.card(vx, vy, vw, vh, 12, [[0, withAlpha(glow, 0.35)], [0.55, '#070a12'], [1, '#020306']]);
-                    cv.strokeRoundRect(vx, vy, vw, vh, 12, 1.5, withAlpha(JF_CYAN, 0.4));
+                    cv.card(vx, vy, vw, vh, rad, [[0, withAlpha(glow, 0.35)], [0.55, '#070a12'], [1, '#020306']]);
+                    if (!isFs) cv.strokeRoundRect(vx, vy, vw, vh, rad, 1.5, withAlpha(JF_CYAN, 0.4));
 
                     // Animated cinema horizon bars in Demo/Simulated mode
                     const phase = (Date.now() / 650);
@@ -946,17 +1010,31 @@ mgu.run({
 
                 // Translucent OSD overlay (always shown when paused, loading, error, or simulated)
                 if (state.osdVisible || p.state !== 'playing' || !p.hasVideoFrame) {
+                    const padX = isFs ? 24 : 12;
+                    const topY = isFs ? 14 : (vy + 10);
                     // Top info bar
-                    cv.roundRect(vx + 12, vy + 10, vw - 24, 52, 10, withAlpha('#000000', 0.68));
-                    cv.text(clipText(cv, p.item.Name, 24, 900, { font: 'bold' }), vx + 30, vy + 43, 24, '#ffffff', { font: 'bold' });
-                    const metaRight = (p.fps ? (p.fps + ' fps · ') : '') + (p.videoBackend || 'wasm') + ' · Audio: ' + p.audioBackend;
-                    cv.text(metaRight, vx + vw - 30, vy + 42, 18, JF_CYAN, { align: 'right', font: 'num' });
+                    cv.roundRect(vx + padX, topY, vw - padX * 2, 52, 10, withAlpha('#000000', 0.72));
+                    cv.text(clipText(cv, p.item.Name, 24, isFs ? 720 : 840, { font: 'bold' }), vx + padX + 18, topY + 33, 24, '#ffffff', { font: 'bold' });
+                    const scaleLbl = scaleMode === 'fill' ? 'FILL' : scaleMode === 'zoom' ? 'ZOOM' : 'FIT';
+                    const metaRight = p.errorMsg
+                        ? clipText(cv, p.errorMsg, 17, 520)
+                        : ((p.fps ? (p.fps + ' fps · ') : '') + scaleLbl + ' · Audio: ' + p.audioBackend);
+                    const rightEdge = isFs && cv.own ? (vx + vw - padX - 154) : (vx + vw - padX - 18);
+                    cv.text(metaRight, rightEdge, topY + 32, 18, p.errorMsg ? AMBER : JF_CYAN, { align: 'right', font: 'num' });
+                    if (isFs && cv.own) {
+                        G.button(cv, t, vx + vw - padX - 140, topY + 8, 130, 36, 'Exit Full', () => {
+                            state.fullscreen = false;
+                            state.osdVisible = true;
+                            state.osdAt = Date.now();
+                            kick();
+                        }, { key: 'fsExitTop', color: AMBER });
+                    }
 
                     // Bottom transport bar
                     const oy = vy + vh - 122;
-                    cv.roundRect(vx + 12, oy, vw - 24, 112, 12, withAlpha('#050810', 0.84));
-                    cv.strokeRoundRect(vx + 12, oy, vw - 24, 112, 12, 1, withAlpha('#ffffff', 0.16));
-                    drawTransportControls(cv, t, p, vx + 32, oy + 14, vw - 64);
+                    cv.roundRect(vx + padX, oy, vw - padX * 2, 112, 12, withAlpha('#050810', 0.84));
+                    cv.strokeRoundRect(vx + padX, oy, vw - padX * 2, 112, 12, 1, withAlpha('#ffffff', 0.16));
+                    drawTransportControls(cv, t, p, vx + padX + 20, oy + 14, vw - padX * 2 - 40);
                 }
                 return;
             }
@@ -1054,19 +1132,43 @@ mgu.run({
             // Transport buttons row
             const by = y + 46, bh = 46;
             const isVid = player.isVideoItem(p.item);
+            const inVideoStage = isVid && !p.audioOnly && !state.showQueue;
             if (cv.own) {
                 const btns = [
-                    { k: 'trPrev', lbl: 'Prev', w: 96, run: () => { state.osdAt = Date.now(); player.prev(); } },
-                    { k: 'trRw', lbl: '-15s', w: 96, run: () => { state.osdAt = Date.now(); player.seekBy(-15); } },
-                    { k: 'trPlay', lbl: p.state === 'playing' ? 'Pause' : 'Play', w: 146, primary: true, color: JF_CYAN, run: () => { state.osdAt = Date.now(); player.togglePause(); } },
-                    { k: 'trFw', lbl: '+30s', w: 96, run: () => { state.osdAt = Date.now(); player.seekBy(30); } },
-                    { k: 'trNext', lbl: 'Next', w: 96, run: () => { state.osdAt = Date.now(); player.next(); } },
+                    { k: 'trPrev', lbl: 'Prev', w: 84, run: () => { state.osdAt = Date.now(); player.prev(); } },
+                    { k: 'trRw', lbl: '-15s', w: 84, run: () => { state.osdAt = Date.now(); player.seekBy(-15); } },
+                    { k: 'trPlay', lbl: p.state === 'playing' ? 'Pause' : 'Play', w: 128, primary: true, color: JF_CYAN, run: () => { state.osdAt = Date.now(); player.togglePause(); } },
+                    { k: 'trFw', lbl: '+30s', w: 84, run: () => { state.osdAt = Date.now(); player.seekBy(30); } },
+                    { k: 'trNext', lbl: 'Next', w: 84, run: () => { state.osdAt = Date.now(); player.next(); } },
                 ];
+                if (inVideoStage) {
+                    const sm = videoScaleMode();
+                    const scaleLbl = sm === 'fill' ? 'Crop: Fill' : sm === 'zoom' ? 'Crop: Zoom' : 'Crop: Fit';
+                    btns.push({
+                        k: 'trScale',
+                        lbl: scaleLbl,
+                        w: 132,
+                        color: sm !== 'fit' ? GREEN : null,
+                        run: () => cycleVideoScale(),
+                    });
+                    btns.push({
+                        k: 'trFull',
+                        lbl: state.fullscreen ? 'Exit Full' : 'Full Screen',
+                        w: 136,
+                        color: state.fullscreen ? AMBER : JF_CYAN,
+                        run: () => {
+                            state.fullscreen = !state.fullscreen;
+                            state.osdVisible = true;
+                            state.osdAt = Date.now();
+                            kick();
+                        },
+                    });
+                }
                 if (isVid) {
                     btns.push({
                         k: 'trAudio',
                         lbl: p.audioOnly ? (p.drivingLocked ? 'Driving' : 'Show Video') : 'Audio Only',
-                        w: 142,
+                        w: 128,
                         color: p.audioOnly ? AMBER : JF_PURPLE,
                         busy: p.drivingLocked,
                         run: () => { state.osdAt = Date.now(); player.toggleAudioOnly(); },
@@ -1074,11 +1176,11 @@ mgu.run({
                     btns.push({
                         k: 'trQueue',
                         lbl: state.showQueue ? 'Video' : 'Queue',
-                        w: 102,
-                        run: () => { state.showQueue = !state.showQueue; kick(); },
+                        w: 94,
+                        run: () => { state.showQueue = !state.showQueue; if (state.showQueue) state.fullscreen = false; kick(); },
                     });
                 }
-                btns.push({ k: 'trStop', lbl: 'Stop', w: 92, color: RED, run: () => player.stop() });
+                btns.push({ k: 'trStop', lbl: 'Stop', w: 84, color: RED, run: () => { state.fullscreen = false; player.stop(); } });
 
                 const totalW = btns.reduce((a, b) => a + b.w, 0) + (btns.length - 1) * 10;
                 let bx = x + Math.max(0, (w - totalW) / 2);
@@ -1234,7 +1336,8 @@ mgu.run({
             player.setDrivingState(parked.moving(), parkedOnly);
 
             const t = ctx.theme();
-            const cv = ctx.canvas(1600, 520).clear(t.bg);
+            const isCinemaFs = !!(page === 3 && state.fullscreen && player.item && player.state !== 'idle' && !player.audioOnly && player.isVideoItem(player.item) && !state.showQueue);
+            const cv = ctx.canvas(1600, 520).clear(isCinemaFs ? '#000000' : t.bg);
             ex = G.pageBottom(cv) - G.BOTTOM;
 
             const badges = [];
@@ -1245,7 +1348,11 @@ mgu.run({
             if (player.drivingLocked) badges.push({ text: 'AUDIO ONLY', color: AMBER });
             else if (player.state === 'playing') badges.push({ text: 'PLAYING', color: JF_CYAN });
 
-            G.frame(cv, t, PAGES, page, badges);
+            if (isCinemaFs) {
+                cv.fullscreen = true;
+            } else {
+                G.frame(cv, t, PAGES, page, badges);
+            }
 
             if (page === 0) drawHome(cv, t);
             else if (page === 1) drawLibrary(cv, t);

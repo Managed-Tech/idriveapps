@@ -566,11 +566,13 @@ function httpJson(port, method, urlPath, bodyObj) {
         assert.notStrictEqual(uV1.PlaySessionId, uV2.PlaySessionId, 'video seek must get new PlaySessionId');
         assert.notStrictEqual(uA2.PlaySessionId, uV2.PlaySessionId, 'audio & video must have distinct PlaySessionIds');
 
-        // 2. Verify MordfinPlayer play -> seekTo(300) -> seekBy(30) sends fresh PlaySessionIds, StartTimeTicks, and reuses BMW CommandControl without racing stop/delete
+        // 2. Verify MordfinPlayer play -> seekTo(300) -> seekBy(30) sends fresh PlaySessionIds, StartTimeTicks,
+        //    cleanly disconnects & reconnects CommandControl on stream restart, and uses fast in-file setTime when MP3 is downloaded
         const calls = [];
         const subs = {};
         let connectCount = 0;
         let disconnectCount = 0;
+        let setTimeCalls = [];
         const mockSignals = {
             _mockBmwAudio: true,
             hasNative: () => true,
@@ -578,10 +580,11 @@ function httpJson(port, method, urlPath, bodyObj) {
             on: async (p, name, fn) => { subs[name] = fn; },
             call: async (p, method, params) => {
                 calls.push({ iface: p.iface, method, params });
-                if (method === 'connect') { connectCount++; return { mainConnectionID: 7, amError: 'E_OK' }; }
+                if (method === 'connect') { connectCount++; return { mainConnectionID: 7 + connectCount, amError: 'E_OK' }; }
                 if (method === 'disconnect') { disconnectCount++; return { amError: 'E_OK' }; }
+                if (method === 'setTime') { setTimeCalls.push(params.newTimeElapsed); return { EntError: 'OK' }; }
                 if (method === 'sendButtonEvent') {
-                    await new Promise((r) => setTimeout(r, 15)); // simulate async SOME/IP latency
+                    await new Promise((r) => setTimeout(r, 10)); // simulate async SOME/IP latency
                     return { EntError: 'OK' };
                 }
                 if (method === 'playFile') {
@@ -597,36 +600,44 @@ function httpJson(port, method, urlPath, bodyObj) {
 
         player.play(item, { startSec: 0 });
         await new Promise((r) => setTimeout(r, 80));
-        // Simulate stale high elapsed event right before seek
-        if (subs.currentItemTime) subs.currentItemTime({ elapsed: 5000, total: 1260000 });
+        // Simulate MP3 still downloading (small totalMs so seekTo(300) must do a full clean restart)
+        if (subs.currentItemTime) subs.currentItemTime({ elapsed: 5000, total: 10000 });
 
-        // Seek to 300s, then quickly seekBy(+30) -> 330s
+        // Seek to 300s -> triggers full clean STOP + disconnect + fresh connect + playFile
         player.seekTo(300);
-        await new Promise((r) => setTimeout(r, 80));
+        await new Promise((r) => setTimeout(r, 320));
+
+        // Now simulate MediaPlayer reporting full remaining duration (960s) on the downloaded MP3 -> seekBy(+30) uses fast hardware setTime!
+        if (subs.currentItemTime) subs.currentItemTime({ elapsed: 2000, total: 960000 });
+        const connectsBeforeFast = connectCount;
         player.seekBy(30);
-        await new Promise((r) => setTimeout(r, 120));
+        await new Promise((r) => setTimeout(r, 100));
 
         const audioReqs = reqs.filter((r) => r.pathname.indexOf('/Audio/ep1/stream.mp3') === 0);
         const videoReqs = reqs.filter((r) => r.pathname.indexOf('/Videos/ep1/stream.ts') === 0);
-        assert(audioReqs.length >= 3, 'expected 3 audio stream requests (play + 2 seeks), got ' + audioReqs.length);
-        assert(videoReqs.length >= 3, 'expected 3 video stream requests (play + 2 seeks), got ' + videoReqs.length);
+        assert(audioReqs.length >= 2, 'expected >=2 audio stream requests (play + full seek), got ' + audioReqs.length);
+        assert(videoReqs.length >= 3, 'expected >=3 video stream requests (play + 2 seeks), got ' + videoReqs.length);
 
         // Every request must have a distinct PlaySessionId
         const allSids = audioReqs.concat(videoReqs).map((r) => r.query.PlaySessionId);
         assert.strictEqual(new Set(allSids).size, allSids.length, 'all audio/video PlaySessionIds must be unique across seeks');
 
-        // Verify StartTimeTicks on the seeks (300s and ~330s)
+        // Verify StartTimeTicks on the seeks (300s and ~332s)
         assert.strictEqual(audioReqs[1].query.StartTimeTicks, String(300 * 10000000));
         assert.strictEqual(videoReqs[1].query.StartTimeTicks, String(300 * 10000000));
-        const seek2Ticks = Number(audioReqs[2].query.StartTimeTicks);
-        assert(seek2Ticks >= 329 * 10000000 && seek2Ticks <= 332 * 10000000, 'seekBy(+30) ticks expected ~330s, got ' + seek2Ticks);
+        const seek2Ticks = Number(videoReqs[2].query.StartTimeTicks);
+        assert(seek2Ticks >= 330 * 10000000 && seek2Ticks <= 334 * 10000000, 'seekBy(+30) video ticks expected ~332s, got ' + seek2Ticks);
 
         // Verify previous encodings were cleaned up on Jellyfin
-        assert(deletedSessions.length >= 4, 'expected ActiveEncodings cleanup for prior audio+video sessions, got ' + deletedSessions.length);
+        assert(deletedSessions.length >= 3, 'expected ActiveEncodings cleanup for prior sessions, got ' + deletedSessions.length);
 
-        // Verify CommandControl connection was reused across seeks (connected once, never disconnected until stop)
-        assert.strictEqual(connectCount, 1, 'should connect CommandControl once and reuse across seeks');
-        assert.strictEqual(disconnectCount, 0, 'should not disconnect CommandControl during seeks');
+        // Verify full seek re-connected CommandControl cleanly (connectCount >= 2, disconnectCount >= 1)
+        assert(connectCount >= 2, 'full seek must establish fresh CommandControl connection, got ' + connectCount);
+        assert(disconnectCount >= 1, 'full seek must disconnect prior CommandControl connection, got ' + disconnectCount);
+
+        // Verify fast in-file seek used hardware setTime() without reconnecting CommandControl
+        assert.strictEqual(connectCount, connectsBeforeFast, 'fast in-file seek must not reconnect CommandControl');
+        assert(setTimeCalls.length === 1 && setTimeCalls[0] >= 30000 && setTimeCalls[0] <= 34000, 'fast in-file seek must call setTime(~32000ms), got ' + JSON.stringify(setTimeCalls));
 
         // Also test explicit stop() immediately followed by playUrl() race guard
         const aud = player.bmwAudio;
@@ -636,7 +647,7 @@ function httpJson(port, method, urlPath, bodyObj) {
         assert(fs.existsSync(aud.currentFile), 'in-flight stop() must not delete new playUrl() file');
 
         player.stop();
-        await new Promise((r) => setTimeout(r, 60));
+        await new Promise((r) => setTimeout(r, 80));
         mockJf.close();
     });
 

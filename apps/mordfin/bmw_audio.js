@@ -117,11 +117,13 @@ class BmwAudioPlayer {
         this.currentFile = '';
         this.baseOffsetMs = 0;      // stream StartTimeTicks offset in ms
         this.elapsedMs = 0;         // current player elapsed ms within currentFile
+        this.totalMs = 0;           // total duration reported by BMW MediaPlayer for currentFile
         this.pausedAtMs = 0;
         this.isPaused = false;
         this.playing = false;
         this.playReady = false;
         this.playStartedAt = 0;
+        this.seekGuard = null;
         this.tickWaiter = null;
 
         this.onTime = opts.onTime || (() => {});
@@ -197,8 +199,14 @@ class BmwAudioPlayer {
         const tot = typeof v.total === 'number' ? v.total : (typeof v.totalTime === 'number' ? v.totalTime : 0);
         if (el === null) return;
         if (tot <= 1 && el === 0) return; // initial {0, 1} right after playFile
+        if (tot > 1000) this.totalMs = tot;
         // Drop any lingering high-timestamp event from the previous file right after seek/switch
         if (this.elapsedMs === 0 && el > 10000 && (Date.now() - this.playStartedAt) < 2500) return;
+        // Drop stale pre-seek tick right after hardware setTime()
+        if (this.seekGuard) {
+            if (Date.now() - this.seekGuard.at < 1500 && Math.abs(el - this.seekGuard.targetMs) > 4000) return;
+            this.seekGuard = null;
+        }
         if (this.tickWaiter) {
             const w = this.tickWaiter;
             this.tickWaiter = null;
@@ -257,36 +265,82 @@ class BmwAudioPlayer {
         } catch (e) {}
     }
 
-    async _connectAndPlayFile(filePath, myGen, stopPrevPromise) {
-        if (stopPrevPromise) {
-            try { await stopPrevPromise; } catch (e) {}
+    /** True when targetSec lies inside a completed local MP3 file and can seek instantly via MediaPlayer.setTime(). */
+    canSeekWithinFile(targetSec) {
+        if (!this.playing || this.isPaused || !this.playReady || !this.dlDone || !this.mp || !this.currentFile) return false;
+        const targetMs = Math.round((targetSec || 0) * 1000);
+        if (targetMs < this.baseOffsetMs + 200) return false;
+        // Prefer MediaPlayer's reported total duration; fallback to conservative 160 kbps estimate (20 B/ms)
+        const availMs = this.totalMs > 4000 ? this.totalMs : Math.floor((this.dlBytes / 20000) * 1000);
+        if (availMs < 5000) return false;
+        return targetMs <= this.baseOffsetMs + availMs - 2000;
+    }
+
+    /** Instant hardware seek inside the already-downloaded MP3 file via MediaPlayer.setTime(). */
+    async seekWithinFile(targetSec) {
+        if (!this.canSeekWithinFile(targetSec)) return false;
+        const myGen = this.gen;
+        const fileMs = Math.max(1, Math.round(targetSec * 1000 - this.baseOffsetMs));
+        this.seekGuard = { targetMs: fileMs, at: Date.now() };
+        const r = await this.signals.call(this.mp, 'setTime', { newTimeElapsed: fileMs }, 3000);
+        if (this.gen !== myGen) return false;
+        if (!r || r.EntError !== 'OK') {
+            this.seekGuard = null;
+            throw new Error('BMW setTime failed: ' + (r && r.EntError));
+        }
+        this.elapsedMs = fileMs;
+        this.log.info('bmw_audio: fast in-file setTime -> ' + fileMs + ' ms');
+        return true;
+    }
+
+    async _teardownPrevious(keepFile) {
+        if (this.mp) {
+            await this.signals.call(this.mp, 'sendButtonEvent', { button: 'STOP', action: 'PRESS' }, 2000).catch(() => {});
+            await this.signals.call(this.mp, 'sendButtonEvent', { button: 'STOP', action: 'RELEASE' }, 1500).catch(() => {});
+            await sleep(120);
+        }
+        if (this.cc) {
+            const oldId = this.connId;
+            this.connId = null;
+            if (oldId !== null && oldId >= 0) {
+                await this.signals.call(this.cc, 'disconnect', { mainConnectionID: oldId }, 3000).catch(() => {});
+            }
+            await this._dropLeftovers();
+            await sleep(80);
+        }
+        this._cleanupFiles(keepFile);
+    }
+
+    async _connectAndPlayFile(filePath, myGen, teardownPromise) {
+        if (teardownPromise) {
+            try { await teardownPromise; } catch (e) {}
         }
         if (this.gen !== myGen) return;
         if (!(await this.init())) throw new Error(this.initError || 'BMW MediaPlayer unavailable');
         if (this.gen !== myGen) return;
-        // Reuse existing CommandControl speaker connection on seeks; only connect if not already routed
-        if (this.connId === null) {
-            if (this.cc.isAvailable) {
-                const deadline = Date.now() + 4000;
-                while (!(await this.cc.isAvailable())) {
-                    if (this.gen !== myGen) return;
-                    if (Date.now() > deadline) throw new Error('BMW CommandControl not available');
-                    await sleep(100);
-                }
-            }
-            let r = await this.signals.call(this.cc, 'connect', { sourceID: SOURCE_ID, sinkID: SINK_ID }, 5000);
-            if (this.gen !== myGen) return;
-            if (r && r.amError === 'E_ALREADY_EXISTS') {
-                await this._dropLeftovers();
+
+        // Always establish a fresh CommandControl speaker route (BMW AudioManager drops/mutes route after STOP)
+        if (this.cc.isAvailable) {
+            const deadline = Date.now() + 4000;
+            while (!(await this.cc.isAvailable())) {
                 if (this.gen !== myGen) return;
-                r = await this.signals.call(this.cc, 'connect', { sourceID: SOURCE_ID, sinkID: SINK_ID }, 5000);
-                if (this.gen !== myGen) return;
+                if (Date.now() > deadline) throw new Error('BMW CommandControl not available');
+                await sleep(100);
             }
-            if (!r || (r.amError !== 'E_OK' && r.amError !== 'E_ALREADY_EXISTS')) {
-                throw new Error('BMW audio connect failed: ' + (r && r.amError));
-            }
-            this.connId = (r.mainConnectionID !== undefined && r.mainConnectionID !== null) ? r.mainConnectionID : -1;
         }
+        let r = await this.signals.call(this.cc, 'connect', { sourceID: SOURCE_ID, sinkID: SINK_ID }, 5000);
+        if (this.gen !== myGen) return;
+        if (r && r.amError === 'E_ALREADY_EXISTS') {
+            await this._dropLeftovers();
+            if (this.gen !== myGen) return;
+            r = await this.signals.call(this.cc, 'connect', { sourceID: SOURCE_ID, sinkID: SINK_ID }, 5000);
+            if (this.gen !== myGen) return;
+        }
+        if (!r || (r.amError !== 'E_OK' && r.amError !== 'E_ALREADY_EXISTS')) {
+            throw new Error('BMW audio connect failed: ' + (r && r.amError));
+        }
+        this.connId = (r.mainConnectionID !== undefined && r.mainConnectionID !== null) ? r.mainConnectionID : -1;
+
         const p = await this.signals.call(this.mp, 'playFile', { path: filePath, languageCode: LANG_CODE }, 5000);
         if (this.gen !== myGen) return;
         this.log.info('bmw_audio: playFile(' + path.basename(filePath) + ') -> ' + JSON.stringify(p));
@@ -295,11 +349,39 @@ class BmwAudioPlayer {
         }
         this.playStartedAt = Date.now();
         this.playReady = true;
+
+        // Watchdog: if MediaPlayer accepted playFile but stayed STOPPED/PAUSED without ticking, nudge with PLAY
+        setTimeout(() => {
+            if (this.gen === myGen && this.playing && !this.isPaused && this.elapsedMs === 0 && this.mp) {
+                this.log.info('bmw_audio: nudging MediaPlayer with PLAY button');
+                this.signals.call(this.mp, 'sendButtonEvent', { button: 'PLAY', action: 'PRESS' }, 2000).catch(() => {});
+                this.signals.call(this.mp, 'sendButtonEvent', { button: 'PLAY', action: 'RELEASE' }, 1500).catch(() => {});
+            }
+        }, 1200);
     }
 
     async _replayAt(filePath, targetMs) {
         if (!this.mp) return;
+        const myGen = this.gen;
+        if (this.cc) {
+            const oldId = this.connId;
+            this.connId = null;
+            if (oldId !== null && oldId >= 0) {
+                await this.signals.call(this.cc, 'disconnect', { mainConnectionID: oldId }, 3000).catch(() => {});
+            }
+            await this._dropLeftovers();
+            let r = await this.signals.call(this.cc, 'connect', { sourceID: SOURCE_ID, sinkID: SINK_ID }, 5000);
+            if (this.gen !== myGen) return;
+            if (r && r.amError === 'E_ALREADY_EXISTS') {
+                await this._dropLeftovers();
+                r = await this.signals.call(this.cc, 'connect', { sourceID: SOURCE_ID, sinkID: SINK_ID }, 5000);
+            }
+            if (r && (r.amError === 'E_OK' || r.amError === 'E_ALREADY_EXISTS')) {
+                this.connId = (r.mainConnectionID !== undefined && r.mainConnectionID !== null) ? r.mainConnectionID : -1;
+            }
+        }
         const p = await this.signals.call(this.mp, 'playFile', { path: filePath, languageCode: LANG_CODE }, 5000);
+        if (this.gen !== myGen) return;
         if (!p || p.EntError !== 'OK') throw new Error('BMW replay playFile failed: ' + (p && p.EntError));
         this.playStartedAt = Date.now();
         this.playReady = true;
@@ -308,6 +390,7 @@ class BmwAudioPlayer {
                 this.tickWaiter = res;
                 setTimeout(() => { if (this.tickWaiter === res) { this.tickWaiter = null; res(); } }, 2500);
             });
+            if (this.gen !== myGen) return;
             await this.signals.call(this.mp, 'setTime', { newTimeElapsed: Math.max(1, Math.round(targetMs)) }, 3000).catch(() => {});
         }
     }
@@ -318,17 +401,15 @@ class BmwAudioPlayer {
      */
     async playUrl(audioUrl, startOffsetSec, ext) {
         const myGen = ++this.gen;
+        const wasActive = !!(this.playing || this.isPaused || this.connId !== null);
         this.playReady = false;
+        this.seekGuard = null;
         this._abortDownload();
         this._ensureTmpDir();
 
-        // Stop any currently playing MediaPlayer track immediately (serialized before playFile)
-        const stopPrev = (this.mp && (this.playing || this.isPaused))
-            ? this.signals.call(this.mp, 'sendButtonEvent', { button: 'STOP', action: 'PRESS' }, 2000).catch(() => {})
-            : Promise.resolve();
-
         this.baseOffsetMs = Math.max(0, Math.round((startOffsetSec || 0) * 1000));
         this.elapsedMs = 0;
+        this.totalMs = 0;
         this.pausedAtMs = 0;
         this.isPaused = false;
         this.playing = true;
@@ -337,7 +418,12 @@ class BmwAudioPlayer {
 
         const file = path.join(this.tmpDir, 'mordfin_' + process.pid + '_' + myGen + '.' + (ext || 'mp3'));
         this.currentFile = file;
-        this._cleanupFiles(file);
+
+        // Cleanly tear down previous MediaPlayer + AudioManager session in parallel with buffering the new MP3,
+        // deleting old temp files ONLY AFTER BMW mediaengine finishes STOP + disconnect!
+        const teardownPrev = wasActive
+            ? this._teardownPrevious(file)
+            : Promise.resolve().then(() => this._cleanupFiles(file));
 
         const ok = await this.init();
         if (this.gen !== myGen) return;
@@ -357,7 +443,7 @@ class BmwAudioPlayer {
             const kickPlay = () => {
                 if (started || this.gen !== myGen) return;
                 started = true;
-                this._connectAndPlayFile(file, myGen, stopPrev).then(() => resolve(), (err) => {
+                this._connectAndPlayFile(file, myGen, teardownPrev).then(() => resolve(), (err) => {
                     if (this.gen === myGen) { this.playing = false; this.playReady = false; reject(err); }
                 });
             };
@@ -372,7 +458,7 @@ class BmwAudioPlayer {
                     port: parsed.port || (isHttps ? 443 : 80),
                     path: parsed.path || '/',
                     method: 'GET',
-                    headers: { 'User-Agent': 'Mordfin/1.1.1 (BMW MGU)' },
+                    headers: { 'User-Agent': 'Mordfin/1.2.0 (BMW MGU)' },
                     timeout: 20000,
                 };
                 if (isHttps && this.allowInsecureTls) reqOpts.rejectUnauthorized = false;
@@ -443,6 +529,7 @@ class BmwAudioPlayer {
         if (this.mp) {
             // BMW MediaPlayer ignores PAUSE; STOP actually pauses it cleanly
             await this.signals.call(this.mp, 'sendButtonEvent', { button: 'STOP', action: 'PRESS' }, 3000).catch(() => {});
+            await this.signals.call(this.mp, 'sendButtonEvent', { button: 'STOP', action: 'RELEASE' }, 1500).catch(() => {});
         }
     }
 
@@ -461,11 +548,13 @@ class BmwAudioPlayer {
     async stop() {
         const myGen = ++this.gen;
         this.playReady = false;
+        this.seekGuard = null;
         this.playing = false;
         this.isPaused = false;
         this._abortDownload();
         if (this.mp) {
             await this.signals.call(this.mp, 'sendButtonEvent', { button: 'STOP', action: 'PRESS' }, 2000).catch(() => {});
+            await this.signals.call(this.mp, 'sendButtonEvent', { button: 'STOP', action: 'RELEASE' }, 1500).catch(() => {});
             if (this.gen !== myGen) return;
         }
         if (this.cc && this.connId !== null) {

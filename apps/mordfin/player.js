@@ -206,7 +206,7 @@ class WasmVideoStream {
             port: parsed.port || (isHttps ? 443 : 80),
             path: parsed.path || '/',
             method: 'GET',
-            headers: { 'User-Agent': 'Mordfin/1.1.1 (BMW MGU)' },
+            headers: { 'User-Agent': 'Mordfin/1.2.0 (BMW MGU)' },
             timeout: 20000,
         };
         if (isHttps && this.allowInsecureTls) reqOpts.rejectUnauthorized = false;
@@ -421,6 +421,8 @@ class MordfinPlayer {
         this.simulated = false;
         this.videoBound = false;
         this.hasVideoFrame = false;
+        this.videoW = 0;
+        this.videoH = 0;
 
         this.durationSec = 0;
         this.positionSec = 0;
@@ -786,6 +788,8 @@ class MordfinPlayer {
         this._stopTimers();
         this.audioOnly = this._effectiveAudioOnly();
         this.hasVideoFrame = false;
+        this.videoW = 0;
+        this.videoH = 0;
         this.framesDecoded = 0;
         this.fps = 0;
         this.fpsCounter = 0;
@@ -823,10 +827,10 @@ class MordfinPlayer {
         }
 
         // Built-In MGU Engine: BMW native SOME/IP MediaPlayer audio + TinyH264 WASM H.264 video!
-        this._startBuiltinMguStream(myGen, startSec, quality, maxBitrate, audioPref);
+        this._startBuiltinMguStream(myGen, startSec, quality, maxBitrate, audioPref, isNewPlay);
     }
 
-    _startBuiltinMguStream(myGen, startSec, quality, maxBitrate, audioPref) {
+    _startBuiltinMguStream(myGen, startSec, quality, maxBitrate, audioPref, isNewPlay) {
         this.state = 'loading';
         this.videoBackend = this.audioOnly ? 'none' : 'wasm-h264';
         const wantBmwAudio = audioPref !== 'none' && (this.bmwAudio.hasNative() || (this.ctx.signals && this.ctx.signals._mockBmwAudio));
@@ -835,23 +839,41 @@ class MordfinPlayer {
 
         // 1. Start BMW native speaker audio via CommandControl (0xB020) + MediaPlayer (0xB042)
         if (wantBmwAudio) {
-            const audioSid = this.jf.nextPlaySessionId('a');
-            this.activeSessionIds.push(audioSid);
-            const mp3Url = this.jf.audioMp3Url(this.item, startSec, audioSid);
-            this.log.info('player: starting BMW MediaPlayer audio stream @ ' + Math.round(startSec) + 's (' + audioSid + ')');
-            this.bmwAudio.playUrl(mp3Url, startSec, 'mp3').then(() => {
-                if (this.gen !== myGen) return;
-                this.state = 'playing';
-                this.bmwAudioStartedAt = Date.now();
-                this._emit();
-            }, (e) => {
-                if (this.gen !== myGen) return;
-                const msg = 'BMW audio: ' + ((e && e.message) || e);
-                this.log.warn('player: ' + msg);
-                this.errorMsg = msg;
-                if (this.audioOnly) this.state = 'error';
-                this._emit();
-            });
+            const startFreshAudio = () => {
+                const audioSid = this.jf.nextPlaySessionId('a');
+                this.activeSessionIds.push(audioSid);
+                const mp3Url = this.jf.audioMp3Url(this.item, startSec, audioSid);
+                this.log.info('player: starting BMW MediaPlayer audio stream @ ' + Math.round(startSec) + 's (' + audioSid + ')');
+                this.bmwAudio.playUrl(mp3Url, startSec, 'mp3').then(() => {
+                    if (this.gen !== myGen) return;
+                    this.state = 'playing';
+                    this.bmwAudioStartedAt = Date.now();
+                    this._emit();
+                }, (e) => {
+                    if (this.gen !== myGen) return;
+                    const msg = 'BMW audio: ' + ((e && e.message) || e);
+                    this.log.warn('player: ' + msg);
+                    this.errorMsg = msg;
+                    if (this.audioOnly) this.state = 'error';
+                    this._emit();
+                });
+            };
+
+            if (!isNewPlay && this.bmwAudio.canSeekWithinFile(startSec)) {
+                // Fast hardware seek inside the already-downloaded MP3 file (no reconnect, zero gap!)
+                this.bmwAudio.seekWithinFile(startSec).then(() => {
+                    if (this.gen !== myGen) return;
+                    this.state = 'playing';
+                    this.bmwAudioStartedAt = Date.now();
+                    this._emit();
+                }, (e) => {
+                    if (this.gen !== myGen) return;
+                    this.log.warn('player: fast audio seek failed, restarting MP3 stream: ' + ((e && e.message) || e));
+                    startFreshAudio();
+                });
+            } else {
+                startFreshAudio();
+            }
         } else if (this.audioOnly) {
             this.state = 'playing';
             this.errorMsg = 'BMW MediaPlayer only available on car head unit';
@@ -869,6 +891,8 @@ class MordfinPlayer {
                 getClockMs: () => this._streamClockMs(),
                 onFirstFrame: (w, h) => {
                     if (this.gen !== myGen) return;
+                    this.videoW = w;
+                    this.videoH = h;
                     this._bindVideo();
                     this.hasVideoFrame = true;
                     this.state = 'playing';
@@ -963,6 +987,8 @@ class MordfinPlayer {
         let dim = null;
         if (!this.audioOnly) {
             dim = qualityDims(quality);
+            this.videoW = dim.w;
+            this.videoH = dim.h;
             if (!this.mgvf.open(dim.w, dim.h, dim.h >= 720 ? 1 : 0)) {
                 this.state = 'error';
                 this.errorMsg = 'Failed to create video buffer ' + this.mgvf.filePath;
@@ -1113,6 +1139,8 @@ class MordfinPlayer {
             simulated: this.simulated,
             hasVideoFrame: this.hasVideoFrame,
             videoBound: this.videoBound,
+            videoW: this.videoW,
+            videoH: this.videoH,
             durationSec: this.durationSec,
             positionSec: this.positionSec,
             fps: this.fps,

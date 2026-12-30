@@ -326,7 +326,7 @@ class Display {
      */
     _ring() {
         const tl = this._tabList();
-        const tabs = tl.tabs.length > 1 || tl.settings >= 0 ? tl.tabs.map((x, i) => ({ k: 'tab:' + i, tab: i })) : [];
+        const tabs = (!this.isFullscreen || this.sheet) && (tl.tabs.length > 1 || tl.settings >= 0) ? tl.tabs.map((x, i) => ({ k: 'tab:' + i, tab: i })) : [];
         const scroll = this.pageScroll && this.onScroll ? [{ k: 'scroll', scroll: true }] : [];
         const tgts = (this.pageTargets || []).map((q) => ({ k: 'tgt:' + q.key, tgt: q }));
         const top = this.pageScroll && this.pageScroll.y != null ? this.pageScroll.y : -Infinity;
@@ -575,8 +575,13 @@ class Display {
     _claimTabs(rects, r) {
         const pl = this.place;
         const logical = (q) => (r ? q : { i: q.i, x: (q.x - pl.ox) / pl.scale, y: (q.y - pl.oy) / pl.scale, w: q.w / pl.scale, h: q.h / pl.scale });
-        this.tabs = (rects || []).map(logical);
         const W = pl.w, hx = HMI.left - pl.x, by = pl.h - this.barH();
+        if (this.isFullscreen && this.own()) {
+            this.tabs = [];
+            this.gpu.claim([{ x: hx, y: 0, w: W - hx, h: pl.h }].map(logical));
+            return;
+        }
+        this.tabs = (rects || []).map(logical);
         // the header as far as the HMI's status corner shows through it (iDrive 7); iDrive 8 has none in the
         // app's area: the whole row is the app's, as a tap there must not count as the HMI's (mgu-render closes)
         const he = HMI.status.h ? this.headEnd : W;
@@ -743,10 +748,13 @@ class Display {
         if (!r) { r = new Recorder(w, h, { textScale: scale }); this.recorders.set(key, r); }
         r.reset();
         r.tabRects = null;
+        r.fullscreen = false;
         // full-screen layout: G.frame hands its tabs to the header instead of drawing them
         r.chrome = this.active() && this.place.full && this.screen.chrome !== false ? { tabs: null } : null;
         // where the frame lands on screen (apps that draw some parts in screen pixels, r.xf)
         r.place = this.active() ? this.place : null;
+        // full GPU surface bounds usable by fullscreen video (in surface px, right of iDrive 7 back column)
+        r.surface = this.active() && this.place.full ? { x: HMI.left - this.place.x, y: 0, w: this.place.w - (HMI.left - this.place.x), h: this.place.h } : null;
         // the kit runs the screen: buttons drawn on the page (G.button) take the place of the bar's
         r.own = this.own() && this.active();
         r.extra = r.own && this.place.extra ? this.place.extra : 0;
@@ -767,19 +775,20 @@ class Display {
             if (r.chrome) this.saved = Object.assign({}, this.saved || {}, {
                 name, softImage, w: r.w, h: r.h, textScale: r.textScale, words: new Uint32Array(r.words()),
                 atlases: new Set(r.atlases), ramps: new Set(r.ramps), layersUsed: new Set(r.layersUsed || []), images: new Set(r.images || []), pictures: new Set(r.pictures || []), videos: new Set(r.videos || []), tabs: r.chrome.tabs,
-                reaches: r.extraUsed,
+                reaches: r.extraUsed, fullscreen: !!r.fullscreen,
             });
             return Promise.resolve();
         }
         // Standard/software layout: keep the rightmost 96 px free for the DEMO badge.
         // Full-screen GPU layout draws it below the native status strip in _drawChrome.
-        if (!(r.chrome && this.active() && this.place.full) && !r._cnStamped) {
+        if (!(r.chrome && this.active() && this.place.full) && !r.fullscreen && !r._cnStamped) {
             r.xf().noclip();
             drawCredit(r, r.w - 96, 25);
             r._cnStamped = true;
         }
         // the app's page reaches down or not (never a sheet's frame): _place starts from it
         this.reaches = !!r.extraUsed;
+        this.isFullscreen = !!(this.active() && this.place.full && r.fullscreen && !this.sheet);
         if (this.active()) {
             let out = r;
             if (this.place.full && r.chrome) {
@@ -787,7 +796,7 @@ class Display {
                 this.app = {
                     name, softImage, w: r.w, h: r.h, textScale: r.textScale, words: new Uint32Array(r.words()),
                     atlases: new Set(r.atlases), ramps: new Set(r.ramps), layersUsed: new Set(r.layersUsed || []), images: new Set(r.images || []), pictures: new Set(r.pictures || []), videos: new Set(r.videos || []), tabs: r.chrome.tabs,
-                    reaches: r.extraUsed,
+                    reaches: r.extraUsed, fullscreen: !!r.fullscreen,
                 };
                 out = this._compose();
             } else { this.app = null; this._reach(r.extraUsed); }
@@ -841,7 +850,7 @@ class Display {
         if (a.layersUsed.size) { o.layersUsed = o.layersUsed || new Set(); a.layersUsed.forEach((x) => o.layersUsed.add(x)); }
         o.chrome = { tabs: a.tabs };
         this._reach(a.reaches);             // (before _drawChrome: its focus marks follow the page)
-        this._drawChrome(o);
+        this._drawChrome(o, !!(a.fullscreen && !this.sheet));
         return o;
     }
 
@@ -914,14 +923,36 @@ class Display {
      * Full-screen layout: header, slim bar and the see-through status corner, appended to the
      * frame in the surface's own pixels (xf). Software playback skips this part.
      */
-    _drawChrome(r) {
+    _drawChrome(r, fullscreen) {
         const pl = this.place, t = this.theme(), W = pl.w, H = pl.h;
         const c = this.chromeRec || (this.chromeRec = new Recorder(W, H));
         c.reset();
+        const hx = HMI.left - pl.x;
+        const k = pl.scale, onPage = (key) => !this.sheet && key && (this.pageTargets || []).find((q) => 'tgt:' + q.key === key);
+        const age = Date.now() - this.pressedT, pt = onPage(this.focusKey), pp = age < PRESS_MS && onPage(this.pressed);
+
+        if (fullscreen) {
+            c.tabRects = [];
+            if (pp) {
+                const px = pp.x * k + pl.ox, py = pp.y * k + pl.oy, pw = pp.w * k, ph = pp.h * k, pr = (pp.r != null ? pp.r : pp.h / 2) * k;
+                const f = age / PRESS_MS, d = (2 + 14 * f) * k;
+                c.roundRect(px, py, pw, ph, pr, G.withAlpha(t.sel || t.accent, 0.35 * (1 - f)));
+                c.strokeRoundRect(px - d, py - d, pw + 2 * d, ph + 2 * d, pr + d, (3 * (1 - f) + 1) * k, G.withAlpha(t.sel || t.accent, 0.7 * (1 - f)));
+            }
+            if (pt) {
+                const S = t.sel || t.accent, fx = pt.x * k + pl.ox, fy = pt.y * k + pl.oy, fw = pt.w * k, fh = pt.h * k, fr = (pt.r != null ? pt.r : pt.h / 2) * k;
+                c.roundRect(fx, fy, fw, fh, fr, G.withAlpha('#ffffff', 0.08));
+                c.strokeRoundRect(fx - 8, fy - 8, fw + 16, fh + 16, fr + 8, 6, G.withAlpha(S, 0.55));
+                c.strokeRoundRect(fx - 4, fy - 4, fw + 8, fh + 8, fr + 4, 2.5, '#ffffff');
+            }
+            if (hx > 0) c.clip(0, 0, hx, HMI.colEnd - pl.y).clear(0).noclip();
+            r.xf(1, 0, 0).append(c).xf();
+            return;
+        }
+
         const tb = this.own() ? this._tabList() : r.chrome.tabs || { tabs: [], sel: -1, badges: [] };
         // compact header in the HMI strip's own black, only as wide as its name, tabs and badges:
         // right of it the HMI's strip shows through (radio station, phone signal, status icons)
-        const hx = HMI.left - pl.x;
         const end = G.header(c, Object.assign({}, t, { bg: HMI.headBg }), hx, 0, HMI.status.x - pl.x - hx, FULL.headH,
             this.screen.title || this.spec.title, tb.tabs, tb.sel, tb.badges, true, true);
         // the HMI's own title is in the strip under the header: a narrower header (a sheet: no tabs) stays
@@ -936,8 +967,6 @@ class Display {
             c.strokeRoundRect(ft.x + 4, ft.y + 10, ft.w - 8, ft.h - 20, 10, 2.5, t.sel || t.accent);
         }
         // the page button (or row) the controller is on, and one just pressed
-        const k = pl.scale, onPage = (key) => !this.sheet && key && (this.pageTargets || []).find((q) => 'tgt:' + q.key === key);
-        const age = Date.now() - this.pressedT, pt = onPage(this.focusKey), pp = age < PRESS_MS && onPage(this.pressed);
         if (pp) {
             // lit at once and fading; a ring in the selection colour spreading from it and fading (as the Store's)
             const px = pp.x * k + pl.ox, py = pp.y * k + pl.oy, pw = pp.w * k, ph = pp.h * k, pr = (pp.r != null ? pp.r : pp.h / 2) * k;
