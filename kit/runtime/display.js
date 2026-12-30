@@ -118,6 +118,7 @@ class Display {
         this.ccuLast = null;                         // last controller state (knob counter, press, push), the renderer's
         this.ccuCarLast = null;                      // the same from the car's own messages (FrontCCU)
         this.ownHidden = new Set();                  // more bar buttons left out where the kit runs the screen (hideButton)
+        this.videos = new Map();                     // native mgu-render/1 video slots: id -> '/dev/shm/mgu-video-*'
         G.onConfirm(() => { this.lastWords = null; this.tickHandlers.forEach((fn) => fn()); });   // a reset asks / runs out
         const canvasScreens = (spec.screens || []).filter((s) => s.kind === 'canvas');
         this.screen = canvasScreens[0] || null;
@@ -214,6 +215,7 @@ class Display {
         gpu.on('closed', () => setTimeout(() => { if (this.gpu === gpu) this._syncVisible(); }, 700));
         G.onLayerDrop((id) => { if (this.gpu) this.gpu.dropLayer(id); });
         gpu.connect();
+        this.videos.forEach((f, id) => gpu.video(id, f));
         if (this.grabbing) gpu.grab(true);
         if (this.wheeling) gpu.wheel(true);
     }
@@ -277,6 +279,19 @@ class Display {
         const gate = !this.gpu.native || !this.gpu.info || this.gpu.info.controller;
         this.gpu.grab(this.grabbing || (this.own() && gate && !process.env.MGU_NO_GRAB));
     }
+
+    /** Bind or unbind a native mgu-render/1 video frame file (/dev/shm/mgu-video-<name>). */
+    setVideo(id, file) {
+        if (!file) this.videos.delete(id);
+        else this.videos.set(id, file);
+        if (this.gpu && this.gpu.video) this.gpu.video(id, file);
+    }
+    /** Drop an uploaded native picture from the renderer. */
+    dropPicture(id) {
+        if (this.gpu && this.gpu.dropPicture) this.gpu.dropPicture(id);
+    }
+    /** Whether the connected renderer advertises hardware video support (CAP_VIDEO). */
+    hasVideo() { return !!(this.gpu && this.gpu.ready && this.gpu.native && this.gpu.info && this.gpu.info.video); }
 
     /** The kit runs the screen: mgu-render/1 with touch, full-screen layout. */
     own() { return !!(this.gpu && this.gpu.ready && !this.blocked && this.gpu.native && this.gpu.touch && this.place && this.place.full); }
@@ -368,7 +383,7 @@ class Display {
         // the header keeps the app's tabs (Settings lit for the settings): a tab leaves the sheet for that page
         this.app = {
             name: L.name, softImage: L.softImage, w: r.w, h: r.h, textScale: sc, words: new Uint32Array(r.words()),
-            atlases: new Set(r.atlases), ramps: new Set(r.ramps), layersUsed: new Set(r.layersUsed || []), images: new Set(r.images || []),
+            atlases: new Set(r.atlases), ramps: new Set(r.ramps), layersUsed: new Set(r.layersUsed || []), images: new Set(r.images || []), pictures: new Set(r.pictures || []), videos: new Set(r.videos || []),
             tabs: this.tabInfo || { tabs: [], sel: -1, badges: [] }, reaches: r.extraUsed,
         };
         this._send(L.name, this._compose(), L.softImage, false);
@@ -751,7 +766,7 @@ class Display {
         if (this.sheet && this.active() && this.place.full) {
             if (r.chrome) this.saved = Object.assign({}, this.saved || {}, {
                 name, softImage, w: r.w, h: r.h, textScale: r.textScale, words: new Uint32Array(r.words()),
-                atlases: new Set(r.atlases), ramps: new Set(r.ramps), layersUsed: new Set(r.layersUsed || []), images: new Set(r.images || []), tabs: r.chrome.tabs,
+                atlases: new Set(r.atlases), ramps: new Set(r.ramps), layersUsed: new Set(r.layersUsed || []), images: new Set(r.images || []), pictures: new Set(r.pictures || []), videos: new Set(r.videos || []), tabs: r.chrome.tabs,
                 reaches: r.extraUsed,
             });
             return Promise.resolve();
@@ -771,7 +786,7 @@ class Display {
                 // keep the app's own part: the display redraws the header and bar over it by itself
                 this.app = {
                     name, softImage, w: r.w, h: r.h, textScale: r.textScale, words: new Uint32Array(r.words()),
-                    atlases: new Set(r.atlases), ramps: new Set(r.ramps), layersUsed: new Set(r.layersUsed || []), images: new Set(r.images || []), tabs: r.chrome.tabs,
+                    atlases: new Set(r.atlases), ramps: new Set(r.ramps), layersUsed: new Set(r.layersUsed || []), images: new Set(r.images || []), pictures: new Set(r.pictures || []), videos: new Set(r.videos || []), tabs: r.chrome.tabs,
                     reaches: r.extraUsed,
                 };
                 out = this._compose();
@@ -821,6 +836,8 @@ class Display {
         o._grow(a.words.length); o.u.set(a.words, 0); o.n = a.words.length;
         a.atlases.forEach((x) => o.atlases.add(x)); a.ramps.forEach((x) => o.ramps.add(x));
         if (a.images) a.images.forEach((x) => o.images.add(x));
+        if (a.pictures) a.pictures.forEach((x) => o.pictures.add(x));
+        if (a.videos) a.videos.forEach((x) => o.videos.add(x));
         if (a.layersUsed.size) { o.layersUsed = o.layersUsed || new Set(); a.layersUsed.forEach((x) => o.layersUsed.add(x)); }
         o.chrome = { tabs: a.tabs };
         this._reach(a.reaches);             // (before _drawChrome: its focus marks follow the page)
@@ -855,7 +872,7 @@ class Display {
         const words = new Uint32Array(r.words());
         this.last = {
             name, softImage, w: r.w, h: r.h,
-            frame: { words: () => words, atlases: new Set(r.atlases), ramps: new Set(r.ramps), layersUsed: new Set(r.layersUsed || []), images: new Set(r.images || []) },
+            frame: { words: () => words, atlases: new Set(r.atlases), ramps: new Set(r.ramps), layersUsed: new Set(r.layersUsed || []), images: new Set(r.images || []), pictures: new Set(r.pictures || []), videos: new Set(r.videos || []) },
         };
         if (!this.keepTimer) {
             this.keepTimer = setInterval(() => {

@@ -32,8 +32,17 @@ const isPipe = (p) => process.platform === 'win32' && String(p).toLowerCase().in
 const isSocket = (p) => { if (isPipe(p)) return true; try { return fs.statSync(p).isSocket(); } catch (e) { return false; } };
 const M = { HELLO: 1, PLACE: 2, SHOW: 3, ATLAS: 4, RAMP: 5, LAYER: 6, FRAME: 7, DROP_LAYER: 8, IMAGE: 9, GRAB: 10 };
 const E = { READY: 101, TICK: 102, ERROR: 103, STATS: 104, CCU: 105 };
-// touch (mgu-render, IterioDev's mgu-renderd): message 9 is CLAIM there; 105 and 106 come back as TOUCH and CLOSED
-const CLAIM = 9, TOUCH = 105, CLOSED = 106;
+// touch, pictures and video (mgu-render, IterioDev's mgu-renderd): message 9 is CLAIM; 10 IMAGE, 11 DROP_IMAGE, 13 VIDEO, 14 DROP_VIDEO
+const CLAIM = 9, MI_IMAGE = 10, MI_DROP_IMAGE = 11, MI_VIDEO = 13, MI_DROP_VIDEO = 14, TOUCH = 105, CLOSED = 106;
+const PIC_MAX = 64, PIC_BYTES = 32 << 20;
+function premultiply(d) {
+    const b = Buffer.allocUnsafe(d.length);
+    for (let i = 0; i < d.length; i += 4) {
+        const a = d[i + 3];
+        b[i] = (d[i] * a + 127) / 255; b[i + 1] = (d[i + 1] * a + 127) / 255; b[i + 2] = (d[i + 2] * a + 127) / 255; b[i + 3] = a;
+    }
+    return b;
+}
 // mgu-render/1 (mgu-store native/mgu-render/PROTOCOL.md)
 const X = { MODE: 0x4d520001, GRAB: 0x4d520002, WHEEL: 0x4d520006, READY: 0x4d520101, STATE: 0x4d520102, CCU: 0x4d520103 };
 const X_MODE_LAYER = 1;
@@ -61,7 +70,10 @@ class RenderClient extends EventEmitter {
         this.placement = null;
         this.visible = false;
         this.inbuf = Buffer.alloc(0);
-        this.sent = { atlas: new Set(), ramp: new Set(), layer: new Set(), image: new Map() };
+        this.sent = { atlas: new Set(), ramp: new Set(), layer: new Set(), image: new Map(), picture: new Map() };
+        this.pictureBytes = 0;
+        this.picSeq = 0;
+        this.videos = new Map();     // id -> '/dev/shm/mgu-video-<name>'
         this.stats = null;
         this.waiting = false;        // a frame was sent, no tick back yet
         this.retry = null;
@@ -195,7 +207,7 @@ class RenderClient extends EventEmitter {
         if (this.sock) this.sock.destroy();
         if (this.fd !== null) { fs.closeSync(this.fd); this.fd = null; }
     }
-    _reset() { this.sent.atlas.clear(); this.sent.ramp.clear(); this.sent.layer.clear(); this.sent.image.clear(); this.waiting = false; }
+    _reset() { this.sent.atlas.clear(); this.sent.ramp.clear(); this.sent.layer.clear(); this.sent.image.clear(); this.sent.picture.clear(); this.pictureBytes = 0; this.waiting = false; }
     _write(b) {
         if (this.fd !== null) { fs.writeSync(this.fd, b); return true; }
         return this.sock && this.connected ? this.sock.write(b) : false;
@@ -228,7 +240,7 @@ class RenderClient extends EventEmitter {
             if (type === X.READY && p.length >= 12) {
                 const caps = p.readUInt32LE(8);
                 this.native = true;
-                this.info = { touch: !!(caps & 1), controller: !!(caps & 2), frontGate: !!(caps & 4), wheel: !!(caps & 64) };
+                this.info = { touch: !!(caps & 1), controller: !!(caps & 2), frontGate: !!(caps & 4), pixmap: !!(caps & 8), video: !!(caps & 16), wheel: !!(caps & 64) };
                 // the app area (where the HMI leaves room for apps, in screen px): after the embed box
                 this.area = p.length >= 44 ? { x: p.readInt32LE(28), y: p.readInt32LE(32), w: p.readInt32LE(36), h: p.readInt32LE(40) } : null;
             } else if (type === E.READY) {
@@ -243,6 +255,7 @@ class RenderClient extends EventEmitter {
                 // after the app's placement (sent in 'ready'): SHOW again. A SHOW sent before the renderer
                 // knew where the app goes (or before X_MODE) left the first app opened after start blank.
                 if (this.placement) this._sendPlace();
+                if (this.native) this._sendVideos();
                 if (this.visible) this._write(this._u32msg(M.SHOW, [1]));
                 if (this.native && this.grabbing) this._sendGrab(1);
                 if (this.native && this.wheeling) this._write(this._u32msg(X.WHEEL, [1]));
@@ -292,7 +305,24 @@ class RenderClient extends EventEmitter {
         // the old one (sent again, they replace those)
         if (resize) this._reset();
         else if (scaleChanged) { this.sent.layer.clear(); this.waiting = false; }
-        if (this.ready) this._sendPlace();
+        if (this.ready) {
+            this._sendPlace();
+            if (resize && this.native) this._sendVideos();
+        }
+    }
+    /** Bind video slot `id` to `/dev/shm/mgu-video-<name>` (null forgets it). Native mgu-render/1 only. */
+    video(id, file) {
+        if (!file) {
+            if (this.videos.delete(id) && this.ready && this.native) this._write(this._u32msg(MI_DROP_VIDEO, [id]));
+            return;
+        }
+        this.videos.set(id, file);
+        if (this.ready && this.native) this._sendVideo(id, file);
+    }
+    _sendVideos() { this.videos.forEach((file, id) => this._sendVideo(id, file)); }
+    _sendVideo(id, file) {
+        const head = new Uint32Array([id]);
+        this._write(msg(MI_VIDEO, Buffer.concat([words(head), Buffer.from(file)])));
     }
     _sendPlace() {
         const p = this.placement, b = Buffer.alloc(28);
@@ -331,7 +361,42 @@ class RenderClient extends EventEmitter {
         if (r.ramps) r.ramps.forEach((id) => this._ensureRamp(id));
         if (r.layersUsed || r.sublayers) (r.layersUsed || r.sublayers).forEach((id) => this._ensureLayer(id));
         if (r.images) r.images.forEach((id) => this._ensureImage(id));
+        if (r.pictures && this.native) {
+            this.picSeq++;
+            r.pictures.forEach((id) => this._ensurePicture(id, r.pictures));
+        }
     }
+    /** upload a native mgu-render/1 picture (premultiplied RGBA, up to 1024x1024) with LRU eviction */
+    _ensurePicture(id, keep) {
+        const im = rec.pictureById && rec.pictureById.get(id);
+        if (!im || !im.data || im.w < 1 || im.h < 1 || im.w > 1024 || im.h > 1024) return;
+        const have = this.sent.picture.get(id);
+        if (have && have.ver === im.ver) { have.used = this.picSeq; return; }
+        if (have) this._dropPicture(id);
+        const bytes = im.w * im.h * 4;
+        while (this.sent.picture.size >= PIC_MAX || this.pictureBytes + bytes > PIC_BYTES) {
+            let old = null;
+            for (const [k, v] of this.sent.picture) {
+                if (!(keep && keep.has(k)) && (!old || v.used < old[1].used)) old = [k, v];
+            }
+            if (!old) return;
+            this._dropPicture(old[0]);
+        }
+        const head = Buffer.alloc(12);
+        head.writeUInt32LE(id, 0); head.writeUInt32LE(im.w, 4); head.writeUInt32LE(im.h, 8);
+        const raw = Buffer.from(im.data.buffer, im.data.byteOffset, bytes);
+        this._write(msg(MI_IMAGE, Buffer.concat([head, premultiply(raw)])));
+        this.sent.picture.set(id, { bytes, ver: im.ver, used: this.picSeq });
+        this.pictureBytes += bytes;
+    }
+    _dropPicture(id) {
+        const s = this.sent.picture.get(id);
+        if (!s) return;
+        this.sent.picture.delete(id);
+        this.pictureBytes -= s.bytes;
+        if (this.ready && this.native) this._write(this._u32msg(MI_DROP_IMAGE, [id]));
+    }
+    dropPicture(id) { this._dropPicture(id); }
     /** upload a pixel image when this connection hasn't got its current version */
     _ensureImage(id) {
         if (this.native) { if (!this.imgWarned) { this.imgWarned = true; this.log.warn('renderd: pixel images need the upstream dialect'); } return; }

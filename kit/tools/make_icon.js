@@ -111,6 +111,12 @@ if (glyph === 'gauge') {
     c.strokeRoundRect(14, 30, 112, 80, 16, 6, W);
     [[26, '#2a8cff'], [56, '#2fd27a'], [86, A]].forEach(([x, col]) => c.roundRect(x, 58, 28, 10, 5, col));
     c.fillRect(40, 84, 60, 5, W);
+} else if (glyph === 'mordfin') {
+    // Jellyfin-inspired stylized fin / play emblem in white + cyan/purple accent
+    c.strokeRoundRect(16, 16, 108, 108, 28, 6, W);
+    c.convex([[54, 38], [104, 70], [54, 102]], '#00a4dc');
+    c.convex([[44, 46], [84, 70], [44, 94]], '#aa5cc3');
+    c.convex([[56, 52], [90, 70], [56, 88]], W);
 } else {
     c.strokeRoundRect(14, 14, 112, 112, 22, 6, W);
     c.text(glyph, 70, 88, 56, W, { font: 'bold', align: 'center' });

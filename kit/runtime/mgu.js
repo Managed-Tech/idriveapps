@@ -873,6 +873,8 @@ async function runInner(impl) {
         onLayout(fn) { display.onLayout(fn); },
         /** The surface to draw one frame on (record.js Recorder, reused): pass it to ui.image. */
         canvas(w, h) { return display.canvas(w, h); },
+        /** Bind a native mgu-render/1 video frame file (/dev/shm/mgu-video-<name>) to slot id (null to release). */
+        video(id, file) { display.setVideo(id, file); },
         /**
          * Run fn while screen `stateName` is visible: once per screen refresh (up to 60 fps)
          * when the GPU renderer shows it, else about `fps` times a second.

@@ -1,0 +1,137 @@
+{
+  "id": "mordfin",
+  "title": "Mordfin",
+  "description": "Jellyfin media client for BMW MGU (iDrive 7 & 8): Movies, TV Shows & Music with hardware-composited video, phone QR & Quick Connect setup, and parked-only driving mode",
+  "version": "1.0.0",
+  "vendor": "custom",
+  "loggingId": "OAMF",
+  "iconGlyph": "MF",
+  "mguHmi": ["ID7", "ID8"],
+  "memoryKB": 262144,
+  "maxDiskUsage": 41943040,
+  "requires": {
+    "idrive7-renderd": "2.1.18",
+    "mgu-inputgate": "1.1.0"
+  },
+  "signals": {
+    "de.bmw.infotainment.vehicle.Vehicle2": {
+      "statusCarSpeed2": "rs"
+    }
+  },
+  "screens": [
+    {
+      "name": "MAIN",
+      "kind": "canvas",
+      "title": "Mordfin",
+      "buttons": [
+        ["BTN_PAGE", "Next tab"],
+        ["BTN_PLAY", "Play / Pause"],
+        ["BTN_BACK", "Back"],
+        ["BTN_SETTINGS", "Settings"]
+      ]
+    }
+  ],
+  "settings": [
+    {
+      "key": "parkedOnly",
+      "label": "Parked-only video (audio keeps playing)",
+      "type": "bool",
+      "default": true
+    },
+    {
+      "key": "videoQuality",
+      "label": "Video quality",
+      "type": "choice",
+      "default": "720p",
+      "options": [
+        ["720p", "720p (Recommended)"],
+        ["480p", "480p (Low CPU)"],
+        ["1080p", "1080p (High)"],
+        ["audio", "Audio only"]
+      ]
+    },
+    {
+      "key": "maxBitrate",
+      "label": "Max video bitrate",
+      "type": "choice",
+      "default": "4000000",
+      "options": [
+        ["1500000", "1.5 Mbps"],
+        ["4000000", "4 Mbps"],
+        ["8000000", "8 Mbps"],
+        ["16000000", "16 Mbps"]
+      ]
+    },
+    {
+      "key": "audioOutput",
+      "label": "Audio output",
+      "type": "choice",
+      "default": "auto",
+      "options": [
+        ["auto", "Auto (Pulse / ALSA)"],
+        ["pulse", "PulseAudio"],
+        ["alsa", "ALSA"],
+        ["none", "Muted / None"]
+      ]
+    },
+    {
+      "key": "transcode",
+      "label": "Stream mode",
+      "type": "choice",
+      "default": "auto",
+      "options": [
+        ["auto", "Server transcode (H.264/AAC)"],
+        ["direct", "Direct play (original file)"]
+      ]
+    },
+    {
+      "key": "setupServer",
+      "label": "Phone web setup server (port 8097)",
+      "type": "bool",
+      "default": true
+    },
+    {
+      "key": "demo",
+      "label": "Demo library",
+      "type": "choice",
+      "default": "auto",
+      "options": [
+        ["auto", "Auto (when not signed in)"],
+        ["on", "Always demo"],
+        ["off", "Live Jellyfin only"]
+      ]
+    },
+    {
+      "key": "theme",
+      "label": "Colour theme",
+      "type": "choice",
+      "default": "m_tricolour",
+      "options": [
+        ["m_tricolour", "M Tricolour"],
+        ["ice", "Ice White"],
+        ["amber", "Night Amber"],
+        ["m_red", "M Red"]
+      ]
+    },
+    {
+      "key": "layout",
+      "label": "Screen layout",
+      "type": "choice",
+      "default": "full",
+      "options": [
+        ["full", "Full screen"],
+        ["standard", "Standard"]
+      ]
+    },
+    {
+      "key": "renderer",
+      "label": "Renderer",
+      "type": "choice",
+      "default": "auto",
+      "options": [
+        ["auto", "GPU 60 fps"],
+        ["software", "Software"]
+      ]
+    }
+  ]
+}
