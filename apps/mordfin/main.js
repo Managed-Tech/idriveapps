@@ -957,25 +957,26 @@ mgu.run({
 
             if (isVideoView && !state.showQueue) {
                 const isFs = !!state.fullscreen;
+                const hideLeft = isFs && settings.get('hideLeftBar') !== false;
                 const scaleMode = videoScaleMode();
                 // Auto-hide OSD after 5 s while actively playing real video
                 if (p.state === 'playing' && p.hasVideoFrame && state.osdVisible && Date.now() - state.osdAt > 5000) {
                     state.osdVisible = false;
                 }
 
-                // Cinema surface: edge-to-edge full GPU surface in Fullscreen mode, or framed player area normally
+                // Cinema surface: edge-to-edge full GPU surface in Fullscreen mode (optionally covering the left Home/Back column)
                 const vx = isFs ? 0 : 24;
                 const vy = isFs ? 0 : 44;
                 const vw = isFs ? 1600 : 1552;
                 const vh = isFs ? (520 + ex) : fullH;
                 const rad = isFs ? 0 : 12;
 
-                if (isFs && cv.surface) {
-                    const sf = cv.surface;
+                const fsSurf = isFs ? (hideLeft ? (cv.fullSurface || cv.surface) : cv.surface) : null;
+                if (isFs && fsSurf) {
                     cv.xf(1, 0, 0);
-                    cv.fillRect(sf.x, sf.y, sf.w, sf.h, '#000000');
+                    cv.fillRect(fsSurf.x, fsSurf.y, fsSurf.w, fsSurf.h, '#000000');
                     if (p.videoBound && p.hasVideoFrame) {
-                        drawScaledVideo(cv, VIDEO_SLOT_ID, sf.x, sf.y, sf.w, sf.h, 0, p.videoW, p.videoH, scaleMode);
+                        drawScaledVideo(cv, VIDEO_SLOT_ID, fsSurf.x, fsSurf.y, fsSurf.w, fsSurf.h, 0, p.videoW, p.videoH, scaleMode);
                     }
                     cv.xf();
                 } else {
@@ -1017,11 +1018,16 @@ mgu.run({
                     cv.text(clipText(cv, p.item.Name, 24, isFs ? 720 : 840, { font: 'bold' }), vx + padX + 18, topY + 33, 24, '#ffffff', { font: 'bold' });
                     const scaleLbl = scaleMode === 'fill' ? 'FILL' : scaleMode === 'zoom' ? 'ZOOM' : 'FIT';
                     const metaRight = p.errorMsg
-                        ? clipText(cv, p.errorMsg, 17, 520)
+                        ? clipText(cv, p.errorMsg, 17, 460)
                         : ((p.fps ? (p.fps + ' fps · ') : '') + scaleLbl + ' · Audio: ' + p.audioBackend);
-                    const rightEdge = isFs && cv.own ? (vx + vw - padX - 154) : (vx + vw - padX - 18);
+                    const rightEdge = isFs && cv.own ? (vx + vw - padX - 308) : (vx + vw - padX - 18);
                     cv.text(metaRight, rightEdge, topY + 32, 18, p.errorMsg ? AMBER : JF_CYAN, { align: 'right', font: 'num' });
                     if (isFs && cv.own) {
+                        G.button(cv, t, vx + vw - padX - 294, topY + 8, 144, 36, hideLeft ? 'Left Bar: Off' : 'Left Bar: On', () => {
+                            settings.set('hideLeftBar', !hideLeft, 'user');
+                            state.osdAt = Date.now();
+                            kick();
+                        }, { key: 'fsLeftBar', color: hideLeft ? GREEN : null });
                         G.button(cv, t, vx + vw - padX - 140, topY + 8, 130, 36, 'Exit Full', () => {
                             state.fullscreen = false;
                             state.osdVisible = true;
@@ -1350,6 +1356,7 @@ mgu.run({
 
             if (isCinemaFs) {
                 cv.fullscreen = true;
+                cv.hideLeftBar = settings.get('hideLeftBar') !== false;
             } else {
                 G.frame(cv, t, PAGES, page, badges);
             }

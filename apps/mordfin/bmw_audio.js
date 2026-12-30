@@ -28,6 +28,10 @@ const SINK_ID = 1024;
 const LANG_CODE = 7695972; // BMW OapGenericMedia languageCode ("eng")
 const CC_IFACE = 'org.genivi.am.commandinterface.CommandControl';
 const MP_IFACE = 'de.bmw.infotainment.entertainment.mediaplayer.MediaPlayer';
+const MAX_TMP_BYTES = 48 * 1024 * 1024; // 48 MiB tmpfs cap (~52 min of 128 kbps MP3)
+const FAST_START_BYTES = 3 * 1024 * 1024; // 3 MiB (~3+ min of 128k MP3) starts immediately
+const MIN_START_BYTES = 512 * 1024;       // 512 KiB (~32 s) after brief buffer window on slow links
+const BUFFER_WAIT_MS = 2200;              // wait up to 2.2 s for more bytes / full download before opening file
 
 // Fallback minimal SOME/IP descriptors (P18_23w44 / MainApp 8.3.2) if unit's someipInterfaces lacks one
 const seqEnum = (names) => ({ t: 'Enum', w: 1, e: names.split(' ').reduce((o, n, i) => { o[n] = i; return o; }, {}) });
@@ -114,21 +118,29 @@ class BmwAudioPlayer {
         this.dlFd = null;
         this.dlDone = false;
         this.dlBytes = 0;
+        this.openedBytes = 0;       // file size on disk when MediaPlayer.playFile() opened it
+        this.capReached = false;    // true if download stopped at MAX_TMP_BYTES
+        this.expectedDurMs = 0;     // expected remaining track duration in ms (from Jellyfin)
         this.currentFile = '';
         this.baseOffsetMs = 0;      // stream StartTimeTicks offset in ms
         this.elapsedMs = 0;         // current player elapsed ms within currentFile
         this.totalMs = 0;           // total duration reported by BMW MediaPlayer for currentFile
+        this.lastTickAt = 0;        // last time elapsedMs advanced
         this.pausedAtMs = 0;
         this.isPaused = false;
         this.playing = false;
         this.playReady = false;
+        this.reopening = false;
         this.playStartedAt = 0;
         this.seekGuard = null;
         this.tickWaiter = null;
+        this.bufTimer = null;
+        this.stallTimer = null;
 
         this.onTime = opts.onTime || (() => {});
         this.onState = opts.onState || (() => {});
         this.onEnded = opts.onEnded || (() => {});
+        this.onNeedContinuation = opts.onNeedContinuation || null;
         this.onError = opts.onError || (() => {});
 
         this._ensureTmpDir();
@@ -200,6 +212,11 @@ class BmwAudioPlayer {
         if (el === null) return;
         if (tot <= 1 && el === 0) return; // initial {0, 1} right after playFile
         if (tot > 1000) this.totalMs = tot;
+        if (this.tickWaiter) {
+            const w = this.tickWaiter;
+            this.tickWaiter = null;
+            w();
+        }
         // Drop any lingering high-timestamp event from the previous file right after seek/switch
         if (this.elapsedMs === 0 && el > 10000 && (Date.now() - this.playStartedAt) < 2500) return;
         // Drop stale pre-seek tick right after hardware setTime()
@@ -207,34 +224,122 @@ class BmwAudioPlayer {
             if (Date.now() - this.seekGuard.at < 1500 && Math.abs(el - this.seekGuard.targetMs) > 4000) return;
             this.seekGuard = null;
         }
-        if (this.tickWaiter) {
-            const w = this.tickWaiter;
-            this.tickWaiter = null;
-            w();
-        }
+        if (el !== this.elapsedMs) this.lastTickAt = Date.now();
         this.elapsedMs = el;
         this.onTime(this.baseOffsetMs + el, tot);
+
+        // Proactive early-EOF handoff: BMW mediaengine caches file size at open() time, so if the MP3 grew
+        // after playFile() opened it and we are approaching its cached totalMs, reopen cleanly before silence!
+        if (!this.reopening && tot > 4000 && el >= tot - 1200) {
+            if (this.dlBytes > this.openedBytes + 16384) {
+                this._continueInLargerFile('approaching cached EOF ' + el + '/' + tot + 'ms');
+            } else if (this.capReached && this.onNeedContinuation) {
+                const nextSec = (this.baseOffsetMs + el) / 1000;
+                this.log.info('bmw_audio: 48 MiB chunk complete at ' + Math.round(nextSec) + 's -> continuing stream');
+                this.playing = false;
+                this.playReady = false;
+                this._stopStallWatch();
+                this.onNeedContinuation(nextSec);
+            }
+        }
     }
 
     _handleState(v) {
         const s = typeof v === 'string' ? v : (v && (v.playerState || v.name || String(v))) || '';
         this.onState(s);
-        if (/STOPPED|IDLE/.test(s) && this.playing && !this.isPaused && this.playReady) {
+        if (/STOPPED|IDLE/.test(s) && this.playing && !this.isPaused && this.playReady && !this.reopening) {
+            // 1. File grew on disk after playFile() opened it -> BMW mediaengine hit its stale open-time EOF!
+            if (this.dlBytes > this.openedBytes + 8192) {
+                this._continueInLargerFile('open-time EOF at ' + this.elapsedMs + 'ms (opened ' + this.openedBytes + 'B, now ' + this.dlBytes + 'B)');
+                return;
+            }
+            // 2. Download still actively arriving -> wait briefly for more data, then reopen at elapsedMs
             if (!this.dlDone) {
-                // File was still downloading when mediaengine reached early EOF: replay seamlessly once more data arrives
-                const resumeMs = this.elapsedMs;
                 const myGen = this.gen;
                 setTimeout(() => {
-                    if (this.gen === myGen && this.playing && !this.isPaused && this.currentFile) {
-                        this._replayAt(this.currentFile, resumeMs).catch(() => {});
+                    if (this.gen === myGen && this.playing && !this.isPaused && !this.reopening && this.currentFile) {
+                        this._continueInLargerFile('streaming early EOF at ' + this.elapsedMs + 'ms');
                     }
-                }, 800);
-            } else if (this.elapsedMs > 2000) {
+                }, 600);
+                return;
+            }
+            // 3. Reached 48 MiB tmpfs chunk cap on a long movie -> continue with next chunk from Jellyfin
+            if (this.capReached && this.onNeedContinuation) {
+                const nextSec = (this.baseOffsetMs + this.elapsedMs) / 1000;
+                this.log.info('bmw_audio: chunk EOF at ' + Math.round(nextSec) + 's -> requesting continuation');
                 this.playing = false;
                 this.playReady = false;
+                this._stopStallWatch();
+                this.onNeedContinuation(nextSec);
+                return;
+            }
+            // 4. Genuine end of track (only when near expected duration or no duration metadata)
+            const tooEarly = this.expectedDurMs > 20000 && this.elapsedMs > 2000 && this.elapsedMs < this.expectedDurMs - 15000;
+            if (tooEarly && this.onNeedContinuation) {
+                const nextSec = (this.baseOffsetMs + this.elapsedMs) / 1000;
+                this.log.warn('bmw_audio: unexpected early stop at ' + Math.round(this.elapsedMs / 1000) + 's / ' + Math.round(this.expectedDurMs / 1000) + 's -> continuing stream');
+                this.playing = false;
+                this.playReady = false;
+                this._stopStallWatch();
+                this.onNeedContinuation(nextSec);
+                return;
+            }
+            if (this.elapsedMs > 2000) {
+                this.playing = false;
+                this.playReady = false;
+                this._stopStallWatch();
                 this.onEnded();
             }
         }
+    }
+
+    _startStallWatch(myGen) {
+        this._stopStallWatch();
+        this.stallTimer = setInterval(() => {
+            if (this.gen !== myGen || !this.playing || this.isPaused || !this.playReady || this.reopening) return;
+            const silentMs = this.lastTickAt > 0 ? (Date.now() - this.lastTickAt) : (Date.now() - this.playStartedAt);
+            if (silentMs < 2600) return;
+            // MediaPlayer stopped ticking (some MGU builds hit open-time EOF silently without emitting STOPPED)
+            if (this.dlBytes > this.openedBytes + 8192 || !this.dlDone) {
+                this._continueInLargerFile('tick stall after ' + silentMs + 'ms at ' + this.elapsedMs + 'ms');
+            } else if (this.capReached && this.onNeedContinuation && this.elapsedMs > 5000) {
+                const nextSec = (this.baseOffsetMs + this.elapsedMs) / 1000;
+                this.playing = false;
+                this.playReady = false;
+                this._stopStallWatch();
+                this.onNeedContinuation(nextSec);
+            }
+        }, 1000);
+        if (this.stallTimer.unref) this.stallTimer.unref();
+    }
+
+    _stopStallWatch() {
+        if (this.stallTimer) { clearInterval(this.stallTimer); this.stallTimer = null; }
+    }
+
+    _continueInLargerFile(reason) {
+        if (this.reopening || !this.currentFile || !this.playing || this.isPaused) return;
+        const myGen = this.gen;
+        const resumeMs = Math.max(1, this.elapsedMs);
+        this.reopening = true;
+        this.playReady = false;
+        this.log.info('bmw_audio: reopening full file at ' + resumeMs + 'ms (' + reason + ')');
+        this._replayAt(this.currentFile, resumeMs).then(() => {
+            if (this.gen === myGen) {
+                this.reopening = false;
+                this.lastTickAt = Date.now();
+            }
+        }, (e) => {
+            if (this.gen === myGen) {
+                this.reopening = false;
+                this.log.warn('bmw_audio: reopen failed: ' + ((e && e.message) || e));
+                if (this.onNeedContinuation) {
+                    this.playing = false;
+                    this._stopStallWatch();
+                    this.onNeedContinuation((this.baseOffsetMs + resumeMs) / 1000);
+                }
+            }
+        });
     }
 
     _handleError(v) {
@@ -341,14 +446,17 @@ class BmwAudioPlayer {
         }
         this.connId = (r.mainConnectionID !== undefined && r.mainConnectionID !== null) ? r.mainConnectionID : -1;
 
+        this.openedBytes = this.dlBytes;
         const p = await this.signals.call(this.mp, 'playFile', { path: filePath, languageCode: LANG_CODE }, 5000);
         if (this.gen !== myGen) return;
-        this.log.info('bmw_audio: playFile(' + path.basename(filePath) + ') -> ' + JSON.stringify(p));
+        this.log.info('bmw_audio: playFile(' + path.basename(filePath) + ', ' + Math.round(this.openedBytes / 1024) + ' KiB, dlDone=' + this.dlDone + ') -> ' + JSON.stringify(p));
         if (!p || p.EntError !== 'OK') {
             throw new Error('BMW playFile failed: ' + (p && p.EntError));
         }
         this.playStartedAt = Date.now();
+        this.lastTickAt = 0;
         this.playReady = true;
+        this._startStallWatch(myGen);
 
         // Watchdog: if MediaPlayer accepted playFile but stayed STOPPED/PAUSED without ticking, nudge with PLAY
         setTimeout(() => {
@@ -380,41 +488,53 @@ class BmwAudioPlayer {
                 this.connId = (r.mainConnectionID !== undefined && r.mainConnectionID !== null) ? r.mainConnectionID : -1;
             }
         }
+        this.openedBytes = this.dlBytes;
         const p = await this.signals.call(this.mp, 'playFile', { path: filePath, languageCode: LANG_CODE }, 5000);
         if (this.gen !== myGen) return;
         if (!p || p.EntError !== 'OK') throw new Error('BMW replay playFile failed: ' + (p && p.EntError));
         this.playStartedAt = Date.now();
+        this.lastTickAt = 0;
         this.playReady = true;
+        this._startStallWatch(myGen);
         if (targetMs > 500) {
             await new Promise((res) => {
                 this.tickWaiter = res;
                 setTimeout(() => { if (this.tickWaiter === res) { this.tickWaiter = null; res(); } }, 2500);
             });
             if (this.gen !== myGen) return;
+            this.seekGuard = { targetMs: Math.round(targetMs), at: Date.now() };
             await this.signals.call(this.mp, 'setTime', { newTimeElapsed: Math.max(1, Math.round(targetMs)) }, 3000).catch(() => {});
         }
     }
 
     /**
      * Download Jellyfin audio URL into /tmp/mordfin-media/ and play via BMW MediaPlayer.
-     * Starts playback as soon as ~256 KiB is buffered (or download finishes).
+     * Buffers until download finishes, >= 3 MiB arrives, or >= 512 KiB after 2.2s, so BMW mediaengine
+     * sees a large/complete file instead of hitting a 30-second open-time EOF.
      */
-    async playUrl(audioUrl, startOffsetSec, ext) {
+    async playUrl(audioUrl, startOffsetSec, ext, expectedDurSec) {
         const myGen = ++this.gen;
         const wasActive = !!(this.playing || this.isPaused || this.connId !== null);
         this.playReady = false;
+        this.reopening = false;
         this.seekGuard = null;
+        this._stopStallWatch();
+        if (this.bufTimer) { clearTimeout(this.bufTimer); this.bufTimer = null; }
         this._abortDownload();
         this._ensureTmpDir();
 
         this.baseOffsetMs = Math.max(0, Math.round((startOffsetSec || 0) * 1000));
+        this.expectedDurMs = expectedDurSec > 0 ? Math.round(expectedDurSec * 1000) : 0;
         this.elapsedMs = 0;
         this.totalMs = 0;
+        this.lastTickAt = 0;
         this.pausedAtMs = 0;
         this.isPaused = false;
         this.playing = true;
         this.dlDone = false;
         this.dlBytes = 0;
+        this.openedBytes = 0;
+        this.capReached = false;
 
         const file = path.join(this.tmpDir, 'mordfin_' + process.pid + '_' + myGen + '.' + (ext || 'mp3'));
         this.currentFile = file;
@@ -440,9 +560,11 @@ class BmwAudioPlayer {
 
         return new Promise((resolve, reject) => {
             let started = false;
+            let firstByteAt = 0;
             const kickPlay = () => {
                 if (started || this.gen !== myGen) return;
                 started = true;
+                if (this.bufTimer) { clearTimeout(this.bufTimer); this.bufTimer = null; }
                 this._connectAndPlayFile(file, myGen, teardownPrev).then(() => resolve(), (err) => {
                     if (this.gen === myGen) { this.playing = false; this.playReady = false; reject(err); }
                 });
@@ -458,8 +580,8 @@ class BmwAudioPlayer {
                     port: parsed.port || (isHttps ? 443 : 80),
                     path: parsed.path || '/',
                     method: 'GET',
-                    headers: { 'User-Agent': 'Mordfin/1.2.0 (BMW MGU)' },
-                    timeout: 20000,
+                    headers: { 'User-Agent': 'Mordfin/1.2.1 (BMW MGU)' },
+                    timeout: 30000,
                 };
                 if (isHttps && this.allowInsecureTls) reqOpts.rejectUnauthorized = false;
                 if (this.uplink) this.uplink.applyToRequest(reqOpts, parsed.hostname, isHttps);
@@ -478,14 +600,30 @@ class BmwAudioPlayer {
                     }
                     res.on('data', (chunk) => {
                         if (this.gen !== myGen || this.dlFd === null) return;
+                        if (!firstByteAt) {
+                            firstByteAt = Date.now();
+                            // After BUFFER_WAIT_MS, start playback if we already have >= MIN_START_BYTES
+                            this.bufTimer = setTimeout(() => {
+                                this.bufTimer = null;
+                                if (!started && this.gen === myGen && this.dlBytes >= MIN_START_BYTES) kickPlay();
+                            }, BUFFER_WAIT_MS);
+                        }
                         try {
                             fs.writeSync(this.dlFd, chunk, 0, chunk.length);
                             this.dlBytes += chunk.length;
                         } catch (e) {
                             this.log.warn('bmw_audio write: ' + e);
                         }
-                        // Start BMW MediaPlayer once ~256 KiB is on tmpfs (~16s of 128k MP3)
-                        if (!started && this.dlBytes >= 262144) {
+                        // Protect /tmp tmpfs on long movies: cap at 48 MiB (~52 min) and continue seamlessly when reached
+                        if (this.dlBytes >= MAX_TMP_BYTES) {
+                            this.capReached = true;
+                            this.dlDone = true;
+                            this._abortDownload();
+                            if (!started) kickPlay();
+                            return;
+                        }
+                        // Start immediately once >= 3 MiB buffered (~3+ min), or >= 512 KiB after the 2.2s buffer window
+                        if (!started && (this.dlBytes >= FAST_START_BYTES || (this.dlBytes >= MIN_START_BYTES && Date.now() - firstByteAt >= BUFFER_WAIT_MS))) {
                             kickPlay();
                         }
                     });
@@ -525,6 +663,7 @@ class BmwAudioPlayer {
         if (!this.playing || this.isPaused) return;
         this.isPaused = true;
         this.playReady = false;
+        this._stopStallWatch();
         this.pausedAtMs = this.elapsedMs;
         if (this.mp) {
             // BMW MediaPlayer ignores PAUSE; STOP actually pauses it cleanly
@@ -548,9 +687,12 @@ class BmwAudioPlayer {
     async stop() {
         const myGen = ++this.gen;
         this.playReady = false;
+        this.reopening = false;
         this.seekGuard = null;
         this.playing = false;
         this.isPaused = false;
+        this._stopStallWatch();
+        if (this.bufTimer) { clearTimeout(this.bufTimer); this.bufTimer = null; }
         this._abortDownload();
         if (this.mp) {
             await this.signals.call(this.mp, 'sendButtonEvent', { button: 'STOP', action: 'PRESS' }, 2000).catch(() => {});

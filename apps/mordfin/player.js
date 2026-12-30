@@ -206,7 +206,7 @@ class WasmVideoStream {
             port: parsed.port || (isHttps ? 443 : 80),
             path: parsed.path || '/',
             method: 'GET',
-            headers: { 'User-Agent': 'Mordfin/1.2.0 (BMW MGU)' },
+            headers: { 'User-Agent': 'Mordfin/1.2.1 (BMW MGU)' },
             timeout: 20000,
         };
         if (isHttps && this.allowInsecureTls) reqOpts.rejectUnauthorized = false;
@@ -402,6 +402,21 @@ class MordfinPlayer {
             },
             onEnded: () => {
                 if (this.state === 'playing') this._onTrackEnded();
+            },
+            onNeedContinuation: (nextSec) => {
+                if (!this.item || (this.state !== 'playing' && this.state !== 'loading')) return;
+                const myGen = this.gen;
+                const remaining = this.durationSec > 0 ? Math.max(0, this.durationSec - nextSec) : 0;
+                const audioSid = this.jf.nextPlaySessionId('ac');
+                this.activeSessionIds.push(audioSid);
+                const mp3Url = this.jf.audioMp3Url(this.item, nextSec, audioSid);
+                this.log.info('player: continuing BMW audio stream @ ' + Math.round(nextSec) + 's (' + audioSid + ')');
+                this.bmwAudio.playUrl(mp3Url, nextSec, 'mp3', remaining).catch((e) => {
+                    if (this.gen !== myGen) return;
+                    this.log.warn('player: audio continuation failed: ' + ((e && e.message) || e));
+                    this.errorMsg = 'BMW audio: ' + ((e && e.message) || e);
+                    this._emit();
+                });
             },
             onError: (msg) => {
                 this.log.warn('player bmwAudio: ' + msg);
@@ -843,8 +858,9 @@ class MordfinPlayer {
                 const audioSid = this.jf.nextPlaySessionId('a');
                 this.activeSessionIds.push(audioSid);
                 const mp3Url = this.jf.audioMp3Url(this.item, startSec, audioSid);
+                const remainingSec = this.durationSec > 0 ? Math.max(0, this.durationSec - startSec) : 0;
                 this.log.info('player: starting BMW MediaPlayer audio stream @ ' + Math.round(startSec) + 's (' + audioSid + ')');
-                this.bmwAudio.playUrl(mp3Url, startSec, 'mp3').then(() => {
+                this.bmwAudio.playUrl(mp3Url, startSec, 'mp3', remainingSec).then(() => {
                     if (this.gen !== myGen) return;
                     this.state = 'playing';
                     this.bmwAudioStartedAt = Date.now();

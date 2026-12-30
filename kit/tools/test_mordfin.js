@@ -651,6 +651,54 @@ function httpJson(port, method, urlPath, bodyObj) {
         mockJf.close();
     });
 
+    await test('bmw_audio: recovers seamlessly from 30s open-time EOF when file grew after playFile()', async () => {
+        const subs = {};
+        let playFileCount = 0;
+        let setTimeTarget = 0;
+        let endedFired = false;
+        const mockSignals = {
+            _mockBmwAudio: true,
+            hasNative: () => true,
+            proxy: async (iface) => ({ iface, isAvailable: async () => true, getValue: async () => [] }),
+            on: async (p, name, fn) => { subs[name] = fn; },
+            call: async (p, method, params) => {
+                if (method === 'connect') return { mainConnectionID: 55, amError: 'E_OK' };
+                if (method === 'disconnect') return { amError: 'E_OK' };
+                if (method === 'playFile') {
+                    playFileCount++;
+                    setTimeout(() => { if (subs.currentItemTime) subs.currentItemTime({ elapsed: 500, total: 1200000 }); }, 15);
+                    return { EntError: 'OK' };
+                }
+                if (method === 'setTime') { setTimeTarget = params.newTimeElapsed; return { EntError: 'OK' }; }
+                return { EntError: 'OK' };
+            },
+        };
+        const mp3Srv = http.createServer((req, res) => {
+            res.writeHead(200, { 'Content-Type': 'audio/mpeg' });
+            res.end(Buffer.alloc(65536, 0xcc));
+        });
+        await new Promise((res) => mp3Srv.listen(0, '127.0.0.1', res));
+        const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'mordfin-eof-'));
+        const aud = new BmwAudioPlayer({ log: { info() {}, warn() {}, error() {} }, signals: mockSignals }, null, {
+            tmpDir,
+            onEnded: () => { endedFired = true; },
+        });
+        await aud.playUrl('http://127.0.0.1:' + mp3Srv.address().port + '/ep.mp3', 0, 'mp3', 1260);
+        // Simulate file opened at 512 KiB (~30s), then finished downloading at 10 MiB before 30s elapsed
+        aud.openedBytes = 512 * 1024;
+        aud.dlBytes = 10 * 1024 * 1024;
+        aud.dlDone = true;
+        aud.elapsedMs = 30000;
+        subs.playerState('PLAYER_STATE_STOPPED');
+        await new Promise((r) => setTimeout(r, 120));
+        assert.strictEqual(endedFired, false, 'must NOT fire onEnded() on open-time EOF when file grew');
+        assert.strictEqual(playFileCount, 2, 'must reopen full file via playFile()');
+        assert.strictEqual(setTimeTarget, 30000, 'must seek reopened file to 30000ms');
+        assert.strictEqual(aud.openedBytes, 10 * 1024 * 1024, 'openedBytes updated to full file size');
+        await aud.stop();
+        mp3Srv.close();
+    });
+
     await test('build: dist/mordfin declares mguInternet: true and BMW MediaPlayer/CommandControl signals', () => {
         const pkgFile = path.join(ROOT, 'dist', 'mordfin', 'source', 'package.json');
         const manFile = path.join(ROOT, 'dist', 'mordfin', 'source', 'manifest.json');

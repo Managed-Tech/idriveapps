@@ -464,7 +464,7 @@ class JellyfinClient {
             MediaSourceId: this._mediaSourceId(item),
             PlaySessionId: psid,
             AudioCodec: 'mp3',
-            AudioBitRate: 160000,
+            AudioBitRate: 128000,
             AudioChannels: 2,
             AudioSampleRate: 48000,
             StartTimeTicks: startTicks || undefined,

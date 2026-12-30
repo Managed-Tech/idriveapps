@@ -578,7 +578,8 @@ class Display {
         const W = pl.w, hx = HMI.left - pl.x, by = pl.h - this.barH();
         if (this.isFullscreen && this.own()) {
             this.tabs = [];
-            this.gpu.claim([{ x: hx, y: 0, w: W - hx, h: pl.h }].map(logical));
+            const fx = this.isHideLeftBar ? 0 : hx;
+            this.gpu.claim([{ x: fx, y: 0, w: W - fx, h: pl.h }].map(logical));
             return;
         }
         this.tabs = (rects || []).map(logical);
@@ -749,12 +750,14 @@ class Display {
         r.reset();
         r.tabRects = null;
         r.fullscreen = false;
+        r.hideLeftBar = false;
         // full-screen layout: G.frame hands its tabs to the header instead of drawing them
         r.chrome = this.active() && this.place.full && this.screen.chrome !== false ? { tabs: null } : null;
         // where the frame lands on screen (apps that draw some parts in screen pixels, r.xf)
         r.place = this.active() ? this.place : null;
-        // full GPU surface bounds usable by fullscreen video (in surface px, right of iDrive 7 back column)
+        // GPU surface bounds usable by fullscreen video (surface = right of iDrive 7 left column; fullSurface = entire 0..w screen)
         r.surface = this.active() && this.place.full ? { x: HMI.left - this.place.x, y: 0, w: this.place.w - (HMI.left - this.place.x), h: this.place.h } : null;
+        r.fullSurface = this.active() && this.place.full ? { x: 0, y: 0, w: this.place.w, h: this.place.h } : null;
         // the kit runs the screen: buttons drawn on the page (G.button) take the place of the bar's
         r.own = this.own() && this.active();
         r.extra = r.own && this.place.extra ? this.place.extra : 0;
@@ -775,7 +778,7 @@ class Display {
             if (r.chrome) this.saved = Object.assign({}, this.saved || {}, {
                 name, softImage, w: r.w, h: r.h, textScale: r.textScale, words: new Uint32Array(r.words()),
                 atlases: new Set(r.atlases), ramps: new Set(r.ramps), layersUsed: new Set(r.layersUsed || []), images: new Set(r.images || []), pictures: new Set(r.pictures || []), videos: new Set(r.videos || []), tabs: r.chrome.tabs,
-                reaches: r.extraUsed, fullscreen: !!r.fullscreen,
+                reaches: r.extraUsed, fullscreen: !!r.fullscreen, hideLeftBar: !!r.hideLeftBar,
             });
             return Promise.resolve();
         }
@@ -789,6 +792,7 @@ class Display {
         // the app's page reaches down or not (never a sheet's frame): _place starts from it
         this.reaches = !!r.extraUsed;
         this.isFullscreen = !!(this.active() && this.place.full && r.fullscreen && !this.sheet);
+        this.isHideLeftBar = !!(this.isFullscreen && r.hideLeftBar);
         if (this.active()) {
             let out = r;
             if (this.place.full && r.chrome) {
@@ -796,7 +800,7 @@ class Display {
                 this.app = {
                     name, softImage, w: r.w, h: r.h, textScale: r.textScale, words: new Uint32Array(r.words()),
                     atlases: new Set(r.atlases), ramps: new Set(r.ramps), layersUsed: new Set(r.layersUsed || []), images: new Set(r.images || []), pictures: new Set(r.pictures || []), videos: new Set(r.videos || []), tabs: r.chrome.tabs,
-                    reaches: r.extraUsed, fullscreen: !!r.fullscreen,
+                    reaches: r.extraUsed, fullscreen: !!r.fullscreen, hideLeftBar: !!r.hideLeftBar,
                 };
                 out = this._compose();
             } else { this.app = null; this._reach(r.extraUsed); }
@@ -850,7 +854,7 @@ class Display {
         if (a.layersUsed.size) { o.layersUsed = o.layersUsed || new Set(); a.layersUsed.forEach((x) => o.layersUsed.add(x)); }
         o.chrome = { tabs: a.tabs };
         this._reach(a.reaches);             // (before _drawChrome: its focus marks follow the page)
-        this._drawChrome(o, !!(a.fullscreen && !this.sheet));
+        this._drawChrome(o, !!(a.fullscreen && !this.sheet), !!(a.hideLeftBar && !this.sheet));
         return o;
     }
 
@@ -923,7 +927,7 @@ class Display {
      * Full-screen layout: header, slim bar and the see-through status corner, appended to the
      * frame in the surface's own pixels (xf). Software playback skips this part.
      */
-    _drawChrome(r, fullscreen) {
+    _drawChrome(r, fullscreen, hideLeftBar) {
         const pl = this.place, t = this.theme(), W = pl.w, H = pl.h;
         const c = this.chromeRec || (this.chromeRec = new Recorder(W, H));
         c.reset();
@@ -945,7 +949,8 @@ class Display {
                 c.strokeRoundRect(fx - 8, fy - 8, fw + 16, fh + 16, fr + 8, 6, G.withAlpha(S, 0.55));
                 c.strokeRoundRect(fx - 4, fy - 4, fw + 8, fh + 8, fr + 4, 2.5, '#ffffff');
             }
-            if (hx > 0) c.clip(0, 0, hx, HMI.colEnd - pl.y).clear(0).noclip();
+            // Only cut out the iDrive 7 left Home/Back column when hideLeftBar is off
+            if (hx > 0 && !hideLeftBar) c.clip(0, 0, hx, HMI.colEnd - pl.y).clear(0).noclip();
             r.xf(1, 0, 0).append(c).xf();
             return;
         }
