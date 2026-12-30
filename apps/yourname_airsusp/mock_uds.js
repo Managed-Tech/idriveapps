@@ -40,6 +40,7 @@ class MockUdsProvider {
         this.manualLevelOverride = false;
         this.parkedOnly = true;
         this.heightLock = false;
+        this.customOffsetMm = 0;
         this.corners = { fl: 0.4, fr: -0.3, rl: 0.8, rr: 0.2 };
         this.pressureBar = 12.4;
         this.compTempC = 34;
@@ -102,7 +103,9 @@ class MockUdsProvider {
             }
         }
 
-        const targetOffset = C.levelById(this.targetLevel).offsetMm;
+        const targetOffset = this.customOffsetMm !== 0
+            ? this.customOffsetMm
+            : C.levelById(this.targetLevel).offsetMm;
         const speedRate = 10.0; // ~10 mm/s realistic air spring fill/vent rate
         let maxErr = 0;
 
@@ -163,12 +166,41 @@ class MockUdsProvider {
             return [0x59, 0x02, mask, 0x48, 0x0A, 0xB4, 0x04];
         }
 
+        if (sid === 0x10 && data && (data[0] === 0x01 || data[0] === 0x03)) {
+            return [0x50, data[0], 0x00, 0x32, 0x01, 0xF4];
+        }
+        if (sid === 0x31 && data && data[0] === 0x01 && data[1] === 0xAB && data[2] === 0x78) {
+            this.customOffsetMm = 0;
+            this.targetLevel = 3;
+            return [0x71, 0x01, 0xAB, 0x78, 0x00];
+        }
+        if (sid === 0x2E && data && data.length >= 6) {
+            const wdid = ((data[0] << 8) | data[1]).toString(16).toUpperCase().padStart(4, '0');
+            if (wdid === 'DC2C' || wdid === 'DC2D' || wdid === 'DC2E' || wdid === 'DC2F') {
+                const buf = Buffer.from([data[2], data[3], data[4], data[5]]);
+                const mm = buf.readFloatBE(0);
+                // Standard BMW polarity: -mm writes lower/raise opposite; store simulated target
+                this.customOffsetMm = Math.max(-60, Math.min(60, -mm));
+                this.targetLevel = C.inferLevelFromMm(this.customOffsetMm);
+                return [0x6E, data[0], data[1]];
+            }
+            return [0x7F, 0x2E, 0x31];
+        }
+
         if (sid !== 0x22 || !data || data.length < 2) {
             return [0x7F, sid, 0x11]; // Service not supported
         }
 
         const hi = data[0], lo = data[1];
         const did = ((hi << 8) | lo).toString(16).toUpperCase().padStart(4, '0');
+
+        if (did === 'D8EC') {
+            const code = this.activeLevel <= 2 ? 0x0002 : this.activeLevel >= 4 ? 0x0010 : 0x0008;
+            return [0x62, 0xD8, 0xEC, (code >> 8) & 0xFF, code & 0xFF];
+        }
+        if (did === 'DC31') {
+            return [0x62, 0xDC, 0x31, this.customOffsetMm !== 0 ? 0x01 : 0x00, 0x00];
+        }
 
         if (did === 'F150') {
             return [0x62, 0xF1, 0x50, 0x0F, 0x1F, 0x50];

@@ -74,13 +74,11 @@ mgu.run({
         });
 
         ui.onClick('BTN_ACTION', () => {
+            const opts = { parkedOnly: settings.get('parkedOnly') !== false, heightLock: !!settings.get('heightLock') };
             if (page === 1) {
-                interlock.requestArm();
+                interlock.toggleArm(reader.ecuOnline(), opts);
             } else if (page === 2) {
-                const res = reader.dumpSnapshot(interlock.evaluate(reader.ecuOnline(), {
-                    parkedOnly: settings.get('parkedOnly') !== false,
-                    heightLock: !!settings.get('heightLock'),
-                }));
+                const res = reader.dumpSnapshot(interlock.evaluate(reader.ecuOnline(), opts));
                 dumpStatus = res.ok ? 'Saved airsusp-snapshot.json' : ('Dump failed: ' + res.error);
             } else if (page === 0) {
                 reader.runProbe().catch((e) => log.warn('probe: ' + e));
@@ -91,7 +89,10 @@ mgu.run({
         ['BTN_SELECT', 'BTN_ACTION'].forEach((b) => ctx.hideButton(b));
 
         ui.onVisible((name, on) => {
-            if (name === 'MAIN') reader.setVisible(on);
+            if (name === 'MAIN') {
+                reader.setVisible(on);
+                if (!on) interlock.disarm('Auto-disarmed: screen closed');
+            }
         });
         reader.setVisible(ui.isVisible('MAIN'));
         reader.init().catch((e) => log.warn('airsusp diag init: ' + e));
@@ -210,11 +211,13 @@ mgu.run({
             // Status pills along top-right of main panel
             const modeText = reader.isMock() ? 'SIM' : (reader.ecuOnline() ? 'LIVE' : 'OFFLINE');
             const modeCol = reader.isMock() ? AMBER : (reader.ecuOnline() ? GREEN : RED);
+            const armText = il.armed ? 'ARMED' : il.armingConfirm ? 'CONFIRM' : 'DISARMED';
+            const armCol = il.armed ? RED : il.armingConfirm ? AMBER : t.dim;
             let px = 1024;
             const pills = [
-                { text: 'DISARMED', color: t.dim },
+                { text: armText, color: armCol },
                 { text: modeText, color: modeCol },
-                { text: 'READ-ONLY', color: BLUE },
+                { text: 'VDP 0x76', color: BLUE },
             ];
             pills.forEach((p) => {
                 const pw = Math.max(92, cv.textWidth(p.text, 17, { font: 'bold' }) + 26);
@@ -297,10 +300,12 @@ mgu.run({
             }
         }
 
-        /* ---------- Tab 2: Presets (Phase 1 Scaffold Only) ---------- */
+        /* ---------- Tab 2: Presets (Phase 2 Armed Height Control) ---------- */
         function drawPresets(cv, t, il) {
-            G.panel(cv, t, 24, 44, 980, 468, 'Height Presets (Phase 1 Scaffold)');
-            cv.text('Preview only — actuation disabled in Phase 1', 984, 86, 19, AMBER, { align: 'right' });
+            const selPreset = C.PRESETS[selectedPreset] || C.PRESETS[3];
+            G.panel(cv, t, 24, 44, 980, 468, 'Height Presets (VDP 0x76 Control)');
+            const subRight = il.armed ? 'ARMED — Tap Apply to send height offset' : 'Arm on the right to enable Apply / OEM Reset';
+            cv.text(subRight, 984, 86, 18, il.armed ? GREEN : t.dim, { align: 'right' });
 
             const cols = 2, cw = 458, ch = 78, gapX = 24, gapY = 12;
             C.PRESETS.forEach((p, idx) => {
@@ -320,26 +325,50 @@ mgu.run({
                 }
             });
 
-            // Phase 1 read-only safety footer
-            const fy = 464 + ex;
-            cv.roundRect(44, fy - 4, 940, 38, 8, withAlpha(BLUE, 0.1));
-            cv.text('PHASE 1 READ-ONLY: No UDS 0x2F / 0x31 / 0x2E commands exist in this build. See SAFETY.md.', 514, fy + 22, 19, BLUE, { align: 'center' });
+            // Phase 2 Apply + OEM Reset action bar
+            const fy = 462 + ex;
+            if (cv.own) {
+                const applyLbl = reader.controlBusy
+                    ? 'Sending...'
+                    : ('Apply ' + selPreset.label + ' (' + (selPreset.targetOffsetMm >= 0 ? '+' : '') + selPreset.targetOffsetMm + 'mm)');
+                G.button(cv, t, 44, fy, 470, 38, applyLbl, () => {
+                    reader.applyHeightOffset(selPreset.targetOffsetMm, interlock);
+                }, { key: 'applyPreset', primary: il.armed, color: selPreset.extended ? AMBER : BLUE, busy: !il.armed || reader.controlBusy });
 
-            // Right panel: Arm / Disarm (Locked) + Real-Time Safety Interlocks
+                G.button(cv, t, 530, fy, 240, 38, 'OEM Reset (AB78)', () => {
+                    reader.resetToFactoryOem(interlock);
+                }, { key: 'oemReset', color: GREEN, busy: !il.armed || reader.controlBusy });
+            }
+            const ctrlTxt = reader.lastControlResult || (il.armed ? 'Ready (2E DC2C..2F)' : 'DISARMED');
+            const clipCtrl = ctrlTxt.length > 26 ? ctrlTxt.slice(0, 23) + '...' : ctrlTxt;
+            cv.text(clipCtrl, 984, fy + 26, 17, reader.lastControlOk === false ? RED : (reader.lastControlOk ? GREEN : t.dim), { align: 'right' });
+
+            // Right panel: Arm / Disarm (2-Step) + Real-Time Safety Interlocks
             G.panel(cv, t, 1024, 44, 552, 468, 'Arm / Disarm & Safety Interlocks');
 
-            // Locked-out Arm/Disarm toggle
-            const lockBoxY = 108;
-            cv.roundRect(1044, lockBoxY, 512, 84, 10, withAlpha(RED, 0.1));
-            cv.strokeRoundRect(1044, lockBoxY, 512, 84, 1.5, withAlpha(RED, 0.55));
-            cv.text('CONTROL STATE: DISARMED', 1064, lockBoxY + 34, 23, RED, { font: 'bold' });
-            cv.text('Phase 1 hard lockout — arming disabled', 1064, lockBoxY + 64, 18, t.dim);
+            const lockBoxY = 104;
+            const stCol = il.armed ? GREEN : il.armingConfirm ? AMBER : RED;
+            const stTitle = il.actuating ? 'STATE: ACTUATING'
+                : il.armed ? 'STATE: ARMED'
+                : il.armingConfirm ? ('CONFIRM ARM (' + il.confirmSecLeft + 's)')
+                : 'STATE: DISARMED';
+            const stSub = il.statusMsg || (il.armed ? 'Height commands enabled — tap Disarm anytime'
+                : il.armingConfirm ? 'Tap Confirm to arm VDP 0x76 height control'
+                : 'Always boots disarmed — 2-step confirm to arm');
+            cv.roundRect(1044, lockBoxY, 512, 84, 10, withAlpha(stCol, 0.12));
+            cv.strokeRoundRect(1044, lockBoxY, 512, 84, 10, 1.5, withAlpha(stCol, 0.65));
+            cv.text(stTitle, 1064, lockBoxY + 34, 22, stCol, { font: 'bold' });
+            const clipSub = stSub.length > 42 ? stSub.slice(0, 39) + '...' : stSub;
+            cv.text(clipSub, 1064, lockBoxY + 64, 17, t.dim);
             if (cv.own) {
-                G.button(cv, t, 1416, lockBoxY + 20, 124, 44, 'LOCKED', () => { interlock.requestArm(); }, { key: 'armLock', color: RED });
-            }
-
-            if (il.recentArmAttempt) {
-                cv.text(il.recentArmAttempt, 1300, lockBoxY + 108, 18, AMBER, { align: 'center' });
+                const btnLbl = il.armed ? 'DISARM' : il.armingConfirm ? 'CONFIRM' : 'ARM';
+                const btnCol = il.armed ? RED : il.armingConfirm ? AMBER : BLUE;
+                G.button(cv, t, 1412, lockBoxY + 20, 128, 44, btnLbl, () => {
+                    interlock.toggleArm(reader.ecuOnline(), {
+                        parkedOnly: settings.get('parkedOnly') !== false,
+                        heightLock: !!settings.get('heightLock'),
+                    });
+                }, { key: 'armBtn', color: btnCol, primary: il.armed || il.armingConfirm });
             }
 
             // Live interlock rows
@@ -352,14 +381,14 @@ mgu.run({
                     val: il.speedGateBypassed ? ('BYPASSED (' + spdVal + ')') : spdVal,
                 },
                 {
-                    label: 'Armed == false',
-                    col: !il.armed ? GREEN : RED,
-                    val: 'DISARMED (LOCKED)',
+                    label: 'Control State',
+                    col: il.armed ? GREEN : il.armingConfirm ? AMBER : t.dim,
+                    val: il.state,
                 },
                 {
-                    label: 'ECU Online',
+                    label: 'VDP 0x76 Online',
                     col: il.ecuOnline ? GREEN : RED,
-                    val: il.ecuOnline ? (reader.isMock() ? 'ONLINE (SIM)' : 'ONLINE') : 'OFFLINE',
+                    val: il.ecuOnline ? (reader.isMock() ? 'ONLINE (SIM)' : ('ONLINE (' + (reader.ecus.VDP.sgbd || '0x76') + ')')) : 'OFFLINE',
                 },
                 {
                     label: 'Height Lock (Hold)',
@@ -369,7 +398,7 @@ mgu.run({
             ];
 
             checks.forEach((c, i) => {
-                const ry = 216 + i * 48;
+                const ry = 208 + i * 48;
                 cv.roundRect(1044, ry, 512, 40, 8, withAlpha('#ffffff', 0.03));
                 cv.circle(1066, ry + 20, 7, c.col);
                 cv.text(c.label, 1086, ry + 26, 20, t.text);
@@ -378,7 +407,7 @@ mgu.run({
 
             // Quick toggles on Presets tab for Parked-Only bypass & Height Lock (mirrors Settings)
             if (cv.own) {
-                const by = 412;
+                const by = 408;
                 G.button(cv, t, 1044, by, 248, 38, il.parkedOnly ? 'Parked Only: ON' : 'Parked Only: OFF', () => {
                     settings.set('parkedOnly', !settings.get('parkedOnly'));
                 }, { key: 'toggleParked', color: il.parkedOnly ? null : AMBER, primary: !il.parkedOnly });
@@ -389,11 +418,13 @@ mgu.run({
 
             // Overall Phase 2 interlock readiness readout
             const sumY = 464 + ex;
-            const readyCol = il.canArmInPhase2 ? (il.speedGateBypassed ? AMBER : GREEN) : AMBER;
+            const readyCol = il.armed ? GREEN : il.canArmInPhase2 ? (il.speedGateBypassed ? AMBER : GREEN) : RED;
             cv.roundRect(1044, sumY - 4, 512, 38, 8, withAlpha(readyCol, 0.14));
-            const sumTxt = il.canArmInPhase2
-                ? (il.speedGateBypassed ? 'SPEED GATE BYPASSED (Phase 1 locked)' : 'Interlocks: PARKED & READY (Phase 1 locked)')
-                : ('Blocked: ' + il.blockReason);
+            const sumTxt = il.armed
+                ? 'ARMED — Select preset & tap Apply'
+                : il.canArmInPhase2
+                    ? (il.speedGateBypassed ? 'SPEED GATE BYPASSED — Tap ARM' : 'Interlocks PASS — Tap ARM (2-step)')
+                    : ('Blocked: ' + il.blockReason);
             cv.text(sumTxt, 1300, sumY + 22, 18, readyCol, { align: 'center', font: 'bold' });
         }
 
@@ -573,11 +604,13 @@ mgu.run({
                 : (reader.ecuOnline() ? { text: 'LIVE', color: GREEN } : { text: 'OFFLINE', color: RED });
 
             const badges = [
-                { text: 'READ-ONLY', color: BLUE },
                 modeBadge,
             ];
             if (heightLock) badges.push({ text: 'HOLD ' + C.levelById(reader.live.activeLevel).code, color: AMBER });
-            badges.push({ text: 'DISARMED', color: t.dim });
+            badges.push({
+                text: il.armed ? 'ARMED' : il.armingConfirm ? 'CONFIRM' : 'DISARMED',
+                color: il.armed ? RED : il.armingConfirm ? AMBER : t.dim,
+            });
             G.frame(cv, t, PAGES, page, badges);
 
             if (page === 0) drawRideHeight(cv, t, il);

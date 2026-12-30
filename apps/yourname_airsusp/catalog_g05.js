@@ -51,15 +51,34 @@ const LEVELS = [
 ];
 
 const PRESETS = [
-    { id: 'ultralow', label: 'Ultra Low', levelId: 0, targetOffsetMm: -60, extended: true, desc: 'Extended low (-60 mm, parked only)' },
+    { id: 'ultralow', label: 'Ultra Low', levelId: 0, targetOffsetMm: -60, extended: true, desc: 'Extended low (-60 mm)' },
     { id: 'load', label: 'Load', levelId: 1, targetOffsetMm: -40, extended: false, desc: 'Factory loading height (-40 mm)' },
     { id: 'sport', label: 'Sport -20 mm', levelId: 2, targetOffsetMm: -20, extended: false, desc: 'Factory sport stance (-20 mm)' },
     { id: 'normal', label: 'Normal', levelId: 3, targetOffsetMm: 0, extended: false, desc: 'Factory standard height (0 mm)' },
     { id: 'high', label: 'High +20 mm', levelId: 4, targetOffsetMm: 20, extended: false, desc: 'Factory Offroad 1 (+20 mm)' },
     { id: 'offroad2', label: 'Offroad 2 +40 mm', levelId: 5, targetOffsetMm: 40, extended: false, desc: 'Factory Offroad 2 (+40 mm)' },
-    { id: 'maxlift', label: 'Max Lift', levelId: 6, targetOffsetMm: 60, extended: true, desc: 'Extended high (+60 mm, parked only)' },
-    { id: 'custom', label: 'Custom Offset', levelId: 3, targetOffsetMm: -10, extended: false, desc: 'Phase 2 custom mm offset scaffold' },
+    { id: 'maxlift', label: 'Max Lift', levelId: 6, targetOffsetMm: 60, extended: true, desc: 'Extended high (+60 mm)' },
+    { id: 'test10', label: 'Test -10 mm', levelId: 3, targetOffsetMm: -10, extended: false, desc: 'Safe small test step (-10 mm)' },
 ];
+
+/* ---------- Verified Phase 2 Control IDs (VDP 0x76, SGBD 0F1F50 / vdp_g11.prg) ---------- */
+const CONTROL = {
+    MIN_OFFSET_MM: -60,
+    MAX_OFFSET_MM: 60,
+    OFFSET_DIDS: {
+        fl: 'DC2C', // STEUERN_HOEHENSTAENDE_OFFSET_VL (float32 BE mm)
+        fr: 'DC2D', // STEUERN_HOEHENSTAENDE_OFFSET_VR (float32 BE mm)
+        rl: 'DC2E', // STEUERN_HOEHENSTAENDE_OFFSET_HL (float32 BE mm)
+        rr: 'DC2F', // STEUERN_HOEHENSTAENDE_OFFSET_HR (float32 BE mm)
+    },
+    VEHICLE_HEIGHT_DID: 'DC11', // STEUERN_EHC_VEHICLE_HEIGHT (uint16 BE)
+    VEHICLE_HEIGHT_ENUM: {
+        LOW: 0x0002,    // Tiefniveau
+        NORMAL: 0x0008, // Standardniveau
+        HIGH: 0x0010,   // Hochniveau
+    },
+    OFFSET_RESET_RID: 'AB78',   // STEUERN_HOEHENSTAENDE_OFFSET_RESET (0x31 01 AB 78)
+};
 
 /* ---------- Signed/Unsigned Integer Helpers ---------- */
 function readInt(bytes, offset, width, little, signed) {
@@ -115,6 +134,34 @@ const DIDS = {
             if (!payload || !payload.length) return { ok: false, error: 'Empty SW version' };
             const ascii = payload.map((b) => (b >= 32 && b <= 126 ? String.fromCharCode(b) : '.')).join('').trim();
             return { ok: true, values: { version: ascii }, summary: ascii || bytesToHex(payload) };
+        },
+    },
+    'D8EC': {
+        did: 'D8EC',
+        ecu: 'VDP',
+        name: 'Active EHC Vehicle Height (TAB_EHC_VEHICLE_HEIGHT)',
+        verified: true,
+        minBytes: 2,
+        decode(payload) {
+            if (!payload || payload.length < 2) return { ok: false, error: 'Expected >= 2 bytes' };
+            const code = readInt(payload, 0, 2, false, false);
+            const map = { 0x0002: 'Low (0x0002)', 0x0008: 'Normal (0x0008)', 0x0010: 'High (0x0010)' };
+            return {
+                ok: true,
+                values: { code, label: map[code] || ('0x' + hex(code, 4)) },
+                summary: map[code] || ('0x' + hex(code, 4)),
+            };
+        },
+    },
+    'DC31': {
+        did: 'DC31',
+        ecu: 'VDP',
+        name: 'Ride Height Offset Status (DC31)',
+        verified: true,
+        minBytes: 1,
+        decode(payload) {
+            if (!payload || !payload.length) return { ok: false, error: 'Empty DC31' };
+            return { ok: true, values: { raw: bytesToHex(payload) }, summary: bytesToHex(payload) };
         },
     },
     'DC05': {
@@ -447,6 +494,7 @@ module.exports = {
     ECUS,
     LEVELS,
     PRESETS,
+    CONTROL,
     NOMINAL_BASE_MM,
     DIDS,
     PROBE_LIST,

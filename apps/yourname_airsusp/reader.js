@@ -19,19 +19,44 @@ const C = require('./catalog_g05');
 const { MockUdsProvider } = require('./mock_uds');
 
 const ALLOWED_SIDS = new Set([0x22, 0x19]);
+const ALLOWED_OFFSET_DIDS = new Set(['DC2C', 'DC2D', 'DC2E', 'DC2F']);
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-/** Hard read-only guard: throws on any non-read service before touching Diag. */
+/** Hard read-only guard for all polling/discovery paths. */
 function assertReadOnly(sid, data) {
     if (!ALLOWED_SIDS.has(sid)) {
-        throw new Error('PHASE 1 READ-ONLY BLOCK: UDS service 0x' + hex(sid, 2) + ' is forbidden');
+        throw new Error('READ-ONLY BLOCK: UDS service 0x' + hex(sid, 2) + ' is forbidden on read path');
     }
     if (sid === 0x19 && (!Array.isArray(data) || data[0] !== 0x02)) {
-        throw new Error('PHASE 1 READ-ONLY BLOCK: only 0x19 02 (ReadDTCByStatusMask) is allowed');
+        throw new Error('READ-ONLY BLOCK: only 0x19 02 (ReadDTCByStatusMask) is allowed');
     }
     if (sid === 0x22 && (!Array.isArray(data) || data.length !== 2)) {
-        throw new Error('PHASE 1 READ-ONLY BLOCK: 0x22 requires a single 2-byte DID');
+        throw new Error('READ-ONLY BLOCK: 0x22 requires a single 2-byte DID');
     }
+}
+
+/**
+ * Tightly scoped Phase 2 control allowlist for VDP 0x76 (SGBD 0F1F50 / vdp_g11.prg).
+ * Only permits:
+ *   - 0x10 01 / 0x10 03 (Default / Extended Diagnostic Session)
+ *   - 0x2E DC 2C..2F <float32 BE> (4-corner ride height offset)
+ *   - 0x31 01 AB 78 (OEM ride height offset reset)
+ */
+function assertPhase2Control(sid, data) {
+    if (!Array.isArray(data)) throw new Error('CONTROL BLOCK: invalid payload');
+    if (sid === 0x10 && data.length === 1 && (data[0] === 0x01 || data[0] === 0x03)) return;
+    if (sid === 0x31 && data.length === 3 && data[0] === 0x01 && data[1] === 0xAB && data[2] === 0x78) return;
+    if (sid === 0x2E && data.length === 6) {
+        const did = hex(data[0], 2) + hex(data[1], 2);
+        if (ALLOWED_OFFSET_DIDS.has(did)) return;
+    }
+    throw new Error('CONTROL BLOCK: UDS 0x' + hex(sid, 2) + ' not in verified VDP 0x76 allowlist');
+}
+
+function float32BEBytes(val) {
+    const b = Buffer.alloc(4);
+    b.writeFloatBE(val, 0);
+    return [b[0], b[1], b[2], b[3]];
 }
 
 class AirSuspReader {
@@ -80,6 +105,10 @@ class AirSuspReader {
         this.didScanProgress = { done: 0, total: 0, found: 0 };
         this.lastLatencyMs = null;
         this.lastDtcPollAt = 0;
+        this.controlBusy = false;
+        this.lastControlResult = '';
+        this.lastControlOk = null;
+        this.controlLog = [];
     }
 
     _blankEcu(def) {
@@ -245,6 +274,149 @@ class AirSuspReader {
             st.dtcNrc = 'NRC 0x' + hex(parsed.nrc, 2) + ' (' + (NRC[parsed.nrc] || 'rejected') + ')';
         }
         return st.dtcs;
+    }
+
+    /** Low-level verified Phase 2 control request to VDP 0x76 only. */
+    async _physicalControl(sid, data) {
+        assertPhase2Control(sid, data);
+        const addr = C.ECUS.VDP.address;
+        const t0 = Date.now();
+        let uds = null;
+        if (this.isMock()) {
+            uds = await this.mock.request(addr, sid, data);
+        } else {
+            if (!this.diag || !this.diag.available || !this.diag.p) {
+                return { ok: false, uds: null, error: 'TASU unavailable', latencyMs: Date.now() - t0 };
+            }
+            const accept = (b) => b && (b[0] === sid + 0x40 || (b[0] === 0x7F && b[1] === sid));
+            uds = await this.diag.physical(addr, sid, data, 2500, accept, {
+                maxRetries: 0,
+                callTimeoutMs: 3000,
+                hardTimeoutMs: 6000,
+                pendingTimeoutMs: 3000,
+            });
+        }
+        const latencyMs = Date.now() - t0;
+        if (!uds || !uds.length) {
+            return { ok: false, uds: null, error: 'No response (timeout)', rawHex: '', latencyMs };
+        }
+        const rawHex = C.bytesToHex(uds);
+        if (uds[0] === 0x7F) {
+            const nrc = uds[2] !== undefined ? uds[2] : 0;
+            const nrcTxt = NRC[nrc] || ('NRC 0x' + hex(nrc, 2));
+            return { ok: false, uds, nrc, error: 'NRC 0x' + hex(nrc, 2) + ' (' + nrcTxt + ')', rawHex, latencyMs };
+        }
+        if (uds[0] !== sid + 0x40) {
+            return { ok: false, uds, error: 'Unexpected reply ' + rawHex, rawHex, latencyMs };
+        }
+        return { ok: true, uds, rawHex, latencyMs };
+    }
+
+    /**
+     * Phase 2: Write target ride-height offset (mm, clamped to -60..+60 mm) to all 4 corners
+     * via VDP 0x76 (10 03 -> 2E DC2C/DC2D/DC2E/DC2F <float32 BE> -> 10 01).
+     * Requires interlock state === ARMED and verified SGBD 0F1F50 (on live car).
+     */
+    async applyHeightOffset(targetMm, interlock) {
+        if (this.controlBusy) return { ok: false, error: 'Command already in progress' };
+        const b = interlock.validateOffsetMm(targetMm);
+        if (!b.ok) return { ok: false, error: b.reason };
+        if (!interlock.beginActuating()) return { ok: false, error: 'Not ARMED' };
+        if (!this.isMock() && this.ecus.VDP.sgbd && this.ecus.VDP.sgbd !== '0F1F50') {
+            interlock.endActuating(false, 'Blocked: unexpected VDP SGBD ' + this.ecus.VDP.sgbd);
+            return { ok: false, error: 'Unexpected VDP SGBD: ' + this.ecus.VDP.sgbd };
+        }
+
+        this.controlBusy = true;
+        const sign = Number(this.ctx.settings.get('offsetSign')) || -1;
+        const ecuMm = targetMm * sign;
+        const fbytes = float32BEBytes(ecuMm);
+        const trace = { at: Date.now(), op: 'applyHeightOffset', targetMm, ecuMm, steps: [] };
+
+        try {
+            // 1. Extended Diagnostic Session (0x10 03)
+            const s1 = await this._physicalControl(0x10, [0x03]);
+            trace.steps.push({ cmd: '10 03', ok: s1.ok, rawHex: s1.rawHex, error: s1.error });
+            if (!s1.ok) {
+                const msg = '10 03 failed: ' + s1.error;
+                this.lastControlOk = false; this.lastControlResult = msg;
+                interlock.endActuating(false, msg);
+                return { ok: false, error: msg };
+            }
+
+            // 2. Write all 4 corner offsets (VL, VR, HL, HR)
+            const corners = ['fl', 'fr', 'rl', 'rr'];
+            for (const c of corners) {
+                const did = C.CONTROL.OFFSET_DIDS[c];
+                const hi = parseInt(did.slice(0, 2), 16);
+                const lo = parseInt(did.slice(2, 4), 16);
+                const r = await this._physicalControl(0x2E, [hi, lo].concat(fbytes));
+                trace.steps.push({ cmd: '2E ' + did, ok: r.ok, rawHex: r.rawHex, error: r.error });
+                if (!r.ok) {
+                    await this._physicalControl(0x10, [0x01]).catch(() => {});
+                    const msg = '2E ' + did + ' refused: ' + r.error;
+                    this.lastControlOk = false; this.lastControlResult = msg;
+                    interlock.endActuating(false, msg);
+                    return { ok: false, error: msg };
+                }
+                await sleep(30);
+            }
+
+            // 3. Return to Default Session (0x10 01)
+            const s2 = await this._physicalControl(0x10, [0x01]);
+            trace.steps.push({ cmd: '10 01', ok: s2.ok, rawHex: s2.rawHex, error: s2.error });
+
+            const okMsg = 'Applied ' + (targetMm >= 0 ? '+' : '') + targetMm + ' mm (VL/VR/HL/HR)';
+            this.lastControlOk = true;
+            this.lastControlResult = okMsg;
+            interlock.endActuating(true, okMsg);
+            return { ok: true, msg: okMsg };
+        } finally {
+            this.controlLog.push(trace);
+            if (this.controlLog.length > 20) this.controlLog.shift();
+            this.controlBusy = false;
+            this.dumpSnapshot(null);
+        }
+    }
+
+    /**
+     * Phase 2: One-tap Factory OEM Reset (10 03 -> 31 01 AB 78 -> 10 01).
+     * Resets all 4 corner ride-height offsets back to stock 0.0 mm.
+     */
+    async resetToFactoryOem(interlock) {
+        if (this.controlBusy) return { ok: false, error: 'Command already in progress' };
+        if (!interlock.beginActuating()) return { ok: false, error: 'Not ARMED' };
+        this.controlBusy = true;
+        const trace = { at: Date.now(), op: 'resetToFactoryOem', steps: [] };
+        try {
+            const s1 = await this._physicalControl(0x10, [0x03]);
+            trace.steps.push({ cmd: '10 03', ok: s1.ok, rawHex: s1.rawHex, error: s1.error });
+            if (!s1.ok) {
+                const msg = '10 03 failed: ' + s1.error;
+                this.lastControlOk = false; this.lastControlResult = msg;
+                interlock.endActuating(false, msg);
+                return { ok: false, error: msg };
+            }
+            const r = await this._physicalControl(0x31, [0x01, 0xAB, 0x78]);
+            trace.steps.push({ cmd: '31 01 AB 78', ok: r.ok, rawHex: r.rawHex, error: r.error });
+            await this._physicalControl(0x10, [0x01]).catch(() => {});
+            if (!r.ok) {
+                const msg = 'OEM Reset refused: ' + r.error;
+                this.lastControlOk = false; this.lastControlResult = msg;
+                interlock.endActuating(false, msg);
+                return { ok: false, error: msg };
+            }
+            const okMsg = 'OEM Factory Reset OK (31 01 AB 78)';
+            this.lastControlOk = true;
+            this.lastControlResult = okMsg;
+            interlock.endActuating(true, okMsg);
+            return { ok: true, msg: okMsg };
+        } finally {
+            this.controlLog.push(trace);
+            if (this.controlLog.length > 20) this.controlLog.shift();
+            this.controlBusy = false;
+            this.dumpSnapshot(null);
+        }
     }
 
     /** Run the safe read-only 0x22 DID discovery probe across VDP and EHC. */
@@ -483,8 +655,8 @@ class AirSuspReader {
         const payload = {
             format: 1,
             app: 'yourname_airsusp',
-            phase: 1,
-            readOnly: true,
+            phase: 2,
+            readOnly: false,
             mode: this.isMock() ? 'MOCK_UDS' : 'LIVE_TASU',
             savedAt: Date.now(),
             savedAtIso: new Date().toISOString(),
@@ -506,6 +678,7 @@ class AirSuspReader {
                 }, {}),
             } : null,
             diffResults: this.diffResults,
+            controlLog: this.controlLog,
         };
         try {
             try { fs.mkdirSync(this.ctx.dataDir); } catch (mkErr) { if (mkErr.code !== 'EEXIST') throw mkErr; }
@@ -527,7 +700,7 @@ class AirSuspReader {
         let didId = false;
         while (this.running) {
             if (!this.visible) { await sleep(300); continue; }
-            if (this.probing || this.ecuScanning || this.didScanning || this.diffBusy) { await sleep(200); continue; }
+            if (this.probing || this.ecuScanning || this.didScanning || this.diffBusy || this.controlBusy) { await sleep(200); continue; }
 
             const mock = this.isMock();
             if (!mock && (!this.diag || !this.diag.available || !this.diag.p)) {
@@ -540,9 +713,10 @@ class AirSuspReader {
                     await this.readDid('VDP', 'F150');
                     didId = true;
                 }
-                // Live verified VDP 0x76 reads: DC05 (4-corner mm), DC07 (sensor mV), 400E (battery V)
+                // Live verified VDP 0x76 reads: DC05 (4-corner mm), DC07 (sensor mV), D8EC (EHC level), 400E (battery V)
                 await this.readDid('VDP', 'DC05');
                 await this.readDid('VDP', 'DC07');
+                await this.readDid('VDP', 'D8EC');
                 await this.readDid('VDP', '400E');
                 if (mock) {
                     await this.readDid('VDP', 'D902');
