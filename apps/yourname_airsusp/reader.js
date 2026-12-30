@@ -290,12 +290,17 @@ class AirSuspReader {
                 return { ok: false, uds: null, error: 'TASU unavailable', latencyMs: Date.now() - t0 };
             }
             const accept = (b) => b && (b[0] === sid + 0x40 || (b[0] === 0x7F && b[1] === sid));
-            uds = await this.diag.physical(addr, sid, data, 2500, accept, {
-                maxRetries: 0,
-                callTimeoutMs: 3000,
-                hardTimeoutMs: 6000,
-                pendingTimeoutMs: 3000,
-            });
+            try {
+                uds = await this.diag.physical(addr, sid, data, 2500, accept, {
+                    maxRetries: 3,
+                    retryBaseMs: 150,
+                    callTimeoutMs: 3000,
+                    hardTimeoutMs: 8000,
+                    pendingTimeoutMs: 3000,
+                });
+            } catch (e) {
+                return { ok: false, uds: null, error: String(e.message || e), rawHex: '', latencyMs: Date.now() - t0 };
+            }
         }
         const latencyMs = Date.now() - t0;
         if (!uds || !uds.length) {
@@ -372,6 +377,11 @@ class AirSuspReader {
             this.lastControlResult = okMsg;
             interlock.endActuating(true, okMsg);
             return { ok: true, msg: okMsg };
+        } catch (e) {
+            const msg = String(e.message || e);
+            this.lastControlOk = false; this.lastControlResult = msg;
+            interlock.endActuating(false, msg);
+            return { ok: false, error: msg };
         } finally {
             this.controlLog.push(trace);
             if (this.controlLog.length > 20) this.controlLog.shift();
@@ -412,6 +422,11 @@ class AirSuspReader {
             this.lastControlResult = okMsg;
             interlock.endActuating(true, okMsg);
             return { ok: true, msg: okMsg };
+        } catch (e) {
+            const msg = String(e.message || e);
+            this.lastControlOk = false; this.lastControlResult = msg;
+            interlock.endActuating(false, msg);
+            return { ok: false, error: msg };
         } finally {
             this.controlLog.push(trace);
             if (this.controlLog.length > 20) this.controlLog.shift();
@@ -452,6 +467,11 @@ class AirSuspReader {
             this.lastControlResult = okMsg;
             interlock.endActuating(true, okMsg);
             return { ok: true, msg: okMsg };
+        } catch (e) {
+            const msg = String(e.message || e);
+            this.lastControlOk = false; this.lastControlResult = msg;
+            interlock.endActuating(false, msg);
+            return { ok: false, error: msg };
         } finally {
             this.controlLog.push(trace);
             if (this.controlLog.length > 20) this.controlLog.shift();
