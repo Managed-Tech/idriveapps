@@ -492,8 +492,10 @@ class JellyfinClient {
         const psid = opts.playSessionId || this.nextPlaySessionId('v');
         const q = opts.quality || '720p';
         // Tune resolution for Apollo Lake Node 8 WASM decode speed; mgu-render GLES2 scales cleanly to full screen
-        const dim = (q === '360p' || q === '480p') ? { w: 480, h: 270, br: 900000 }
-            : { w: 640, h: 360, br: 1400000 };
+        const dim = q === '360p' ? { w: 480, h: 270, br: 750000 }
+            : q === '480p' ? { w: 512, h: 288, br: 1000000 }
+            : q === '1080p' ? { w: 768, h: 432, br: 2400000 }
+            : { w: 640, h: 360, br: 1500000 };
         const vq = {
             Static: 'false',
             Context: 'Streaming',

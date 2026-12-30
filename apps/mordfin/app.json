@@ -2,7 +2,7 @@
   "id": "mordfin",
   "title": "Mordfin",
   "description": "Jellyfin media client for BMW MGU (iDrive 7 & 8): Movies, TV Shows & Music with hardware-composited video, phone QR & Quick Connect setup, and parked-only driving mode",
-  "version": "1.6.0",
+  "version": "1.7.0",
   "vendor": "custom",
   "loggingId": "OAMF",
   "iconGlyph": "MF",
@@ -76,9 +76,10 @@
       "type": "choice",
       "default": "720p",
       "options": [
+        ["1080p", "1080p / High (432p WASM)"],
         ["720p", "720p / 360p WASM (Recommended)"],
-        ["480p", "480p / 270p WASM (Fastest)"],
-        ["1080p", "1080p (FFmpeg only)"],
+        ["480p", "480p / 288p WASM (Fast)"],
+        ["360p", "360p / 270p WASM (Low data)"],
         ["audio", "Audio only"]
       ]
     },

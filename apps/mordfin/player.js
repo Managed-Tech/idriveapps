@@ -381,6 +381,60 @@ function qualityDims(q) {
     return { w: 1024, h: 576 };
 }
 
+const LANG_NAMES = {
+    eng: 'English', en: 'English', heb: 'Hebrew', he: 'Hebrew', iw: 'Hebrew',
+    spa: 'Spanish', es: 'Spanish', fre: 'French', fra: 'French', fr: 'French',
+    ger: 'German', deu: 'German', de: 'German', ita: 'Italian', it: 'Italian',
+    rus: 'Russian', ru: 'Russian', jpn: 'Japanese', ja: 'Japanese', kor: 'Korean', ko: 'Korean',
+    chi: 'Chinese', zho: 'Chinese', zh: 'Chinese', ara: 'Arabic', ar: 'Arabic',
+    por: 'Portuguese', pt: 'Portuguese', und: 'Unknown',
+};
+
+function formatStreamLabel(s, fallbackPrefix) {
+    if (!s) return fallbackPrefix || 'Track';
+    if (s.DisplayTitle && String(s.DisplayTitle).trim()) return String(s.DisplayTitle).trim();
+    const parts = [];
+    const code = String(s.Language || '').toLowerCase();
+    if (code) parts.push(LANG_NAMES[code] || code.toUpperCase());
+    if (s.Title && parts.indexOf(s.Title) === -1) parts.push(s.Title);
+    if (s.Codec) parts.push(String(s.Codec).toUpperCase());
+    if (s.Channels) parts.push(s.Channels === 6 ? '5.1' : s.Channels === 8 ? '7.1' : s.Channels === 2 ? 'Stereo' : (s.Channels + 'ch'));
+    if (s.IsForced) parts.push('Forced');
+    if (s.IsDefault) parts.push('Default');
+    return parts.length ? parts.join(' · ') : ((fallbackPrefix || 'Track') + ' #' + s.Index);
+}
+
+function extractMediaTracks(mediaSources) {
+    const audio = [];
+    const subs = [];
+    const src = Array.isArray(mediaSources) && mediaSources.length ? mediaSources[0] : null;
+    const list = (src && Array.isArray(src.MediaStreams)) ? src.MediaStreams : [];
+    for (let i = 0; i < list.length; i++) {
+        const s = list[i];
+        if (!s || s.Index == null) continue;
+        if (s.Type === 'Audio') {
+            audio.push({
+                index: s.Index,
+                label: formatStreamLabel(s, 'Audio'),
+                lang: s.Language || '',
+                codec: String(s.Codec || '').toUpperCase(),
+                channels: s.Channels || 0,
+                isDefault: !!s.IsDefault,
+            });
+        } else if (s.Type === 'Subtitle') {
+            subs.push({
+                index: s.Index,
+                label: formatStreamLabel(s, 'Subtitle'),
+                lang: s.Language || '',
+                codec: String(s.Codec || '').toUpperCase(),
+                isDefault: !!s.IsDefault,
+                isForced: !!s.IsForced,
+            });
+        }
+    }
+    return { audio, subs };
+}
+
 /* ---------------- Main MordfinPlayer ---------------- */
 
 class MordfinPlayer {
@@ -439,6 +493,10 @@ class MordfinPlayer {
         this.errorMsg = '';
         this.videoBackend = 'wasm';
         this.audioBackend = 'none';
+        this.audioTracks = [];
+        this.subtitleTracks = [];
+        this.audioStreamIndex = null;
+        this.subtitleStreamIndex = null;
 
         this.ffProc = null;
         this.audioProc = null;
@@ -502,7 +560,92 @@ class MordfinPlayer {
         this.userAudioOnly = !!opts.audioOnly || this.ctx.settings.get('videoQuality') === 'audio' || !this.isVideoItem(item);
         this.positionSec = startSec;
         this.errorMsg = '';
+
+        // Reset & discover audio / subtitle tracks when switching to a new item
+        if (!prev || prev.Id !== item.Id) {
+            this.audioTracks = [];
+            this.subtitleTracks = [];
+            this.audioStreamIndex = null;
+            this.subtitleStreamIndex = null;
+            this._loadTracksForItem(item);
+        }
+
         this._startStream(startSec, true);
+    }
+
+    _applyExtractedTracks(tracks) {
+        this.audioTracks = tracks.audio || [];
+        this.subtitleTracks = tracks.subs || [];
+        if (this.audioStreamIndex === null && this.audioTracks.length) {
+            const def = this.audioTracks.find((t) => t.isDefault) || this.audioTracks[0];
+            if (def) this.audioStreamIndex = def.index;
+        }
+    }
+
+    _loadTracksForItem(item) {
+        if (!item || !this.isVideoItem(item)) return;
+        const inline = extractMediaTracks(item.MediaSources);
+        if (inline.audio.length || inline.subs.length) {
+            this._applyExtractedTracks(inline);
+            return;
+        }
+        if (item._demo || !this.jf || typeof this.jf.getPlaybackInfo !== 'function') return;
+        const itemId = item.Id;
+        this.jf.getPlaybackInfo(itemId).then((info) => {
+            if (!this.item || this.item.Id !== itemId || !info) return;
+            const tracks = extractMediaTracks(info.MediaSources);
+            if (tracks.audio.length || tracks.subs.length) {
+                this._applyExtractedTracks(tracks);
+                this._emit();
+            }
+        }).catch(() => {});
+    }
+
+    setAudioTrack(streamIndex) {
+        const next = (streamIndex === null || streamIndex === undefined) ? null : Number(streamIndex);
+        if (next === this.audioStreamIndex) return;
+        this.audioStreamIndex = next;
+        if (!this.item || this.state === 'idle') { this._emit(); return; }
+        this._updateClock();
+        if (this.state === 'paused') {
+            this._killActiveEncodings();
+            this._stopEngines();
+            this._emit();
+            return;
+        }
+        this._startStream(this.positionSec, false);
+    }
+
+    setSubtitleTrack(streamIndex) {
+        const next = (streamIndex === null || streamIndex === undefined) ? null : Number(streamIndex);
+        if (next === this.subtitleStreamIndex) return;
+        this.subtitleStreamIndex = next;
+        if (!this.item || this.state === 'idle') { this._emit(); return; }
+        this._updateClock();
+        if (this.state === 'paused') {
+            this._killActiveEncodings();
+            this._stopEngines();
+            this._emit();
+            return;
+        }
+        this._startStream(this.positionSec, false);
+    }
+
+    applyQualityChange() {
+        if (!this.item || this.state === 'idle') { this._emit(); return; }
+        const q = this.ctx.settings.get('videoQuality') || '720p';
+        if (this.isVideoItem(this.item)) {
+            this.userAudioOnly = (q === 'audio');
+        }
+        this._updateClock();
+        if (this.state === 'paused') {
+            this.audioOnly = this._effectiveAudioOnly();
+            this._killActiveEncodings();
+            this._stopEngines();
+            this._emit();
+            return;
+        }
+        this._startStream(this.positionSec, false);
     }
 
     _effectiveAudioOnly() {
@@ -898,6 +1041,7 @@ class MordfinPlayer {
                 const streamStartSec = isShortMusic ? 0 : startSec;
                 const mp3Url = this.jf.audioMp3Url(this.item, streamStartSec, audioSid, {
                     audioBitrate: audioBitrate,
+                    audioStreamIndex: this.audioStreamIndex,
                 });
                 const meta = this._clusterMeta(this.item);
                 meta.coverPromise = this.jf && this.jf.fetchCoverJpeg ? this.jf.fetchCoverJpeg(this.item) : null;
@@ -956,6 +1100,7 @@ class MordfinPlayer {
             this.activeSessionIds.push(videoSid);
             const tsUrl = this.jf.wasmVideoTsUrl(this.item, {
                 quality, maxBitrate, startSec, playSessionId: videoSid,
+                subtitleStreamIndex: this.subtitleStreamIndex,
             });
             this.log.info('player: starting built-in WASM H.264 video stream (' + quality + ' @ ' + Math.round(startSec) + 's, ' + videoSid + ')');
             const wv = new WasmVideoStream(this.jf && this.jf.uplink, this.mgvf, {
@@ -1019,6 +1164,8 @@ class MordfinPlayer {
             transcode: transcode,
             startSec: startSec,
             playSessionId: sid,
+            audioStreamIndex: this.audioStreamIndex,
+            subtitleStreamIndex: this.subtitleStreamIndex,
         });
         if (!url) {
             this.state = 'error';
@@ -1219,10 +1366,14 @@ class MordfinPlayer {
             fps: this.fps,
             videoBackend: this.videoBackend,
             audioBackend: this.audioBackend,
+            audioTracks: this.audioTracks,
+            subtitleTracks: this.subtitleTracks,
+            audioStreamIndex: this.audioStreamIndex,
+            subtitleStreamIndex: this.subtitleStreamIndex,
             errorMsg: this.errorMsg,
             tools: this.tools,
         };
     }
 }
 
-module.exports = { MordfinPlayer, MgvfWriter, WasmVideoStream, probeToolchain, VIDEO_SLOT_ID, MGVF_MAGIC, MGVF_HEADER_BYTES };
+module.exports = { MordfinPlayer, MgvfWriter, WasmVideoStream, probeToolchain, extractMediaTracks, VIDEO_SLOT_ID, MGVF_MAGIC, MGVF_HEADER_BYTES };

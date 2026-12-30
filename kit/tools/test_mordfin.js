@@ -28,7 +28,7 @@ const { MordfinConfig, normalizeServerUrl } = require(path.join(ROOT, 'apps', 'm
 const { MguUplink, StreamBridge, encodeDnsQuery, parseDnsResponse } = require(path.join(ROOT, 'apps', 'mordfin', 'uplink'));
 const { JellyfinClient, fmtTime, fmtDuration } = require(path.join(ROOT, 'apps', 'mordfin', 'jellyfin'));
 const { SetupServer } = require(path.join(ROOT, 'apps', 'mordfin', 'setup_server'));
-const { MgvfWriter, MordfinPlayer, MGVF_MAGIC, MGVF_HEADER_BYTES } = require(path.join(ROOT, 'apps', 'mordfin', 'player'));
+const { MgvfWriter, MordfinPlayer, extractMediaTracks, MGVF_MAGIC, MGVF_HEADER_BYTES } = require(path.join(ROOT, 'apps', 'mordfin', 'player'));
 const { TsH264Demuxer, splitAnnexBNals } = require(path.join(ROOT, 'apps', 'mordfin', 'ts_demux'));
 const { BmwAudioPlayer, Mp3FrameChunker, buildId3v23Tag, SOURCE_ID, SINK_ID } = require(path.join(ROOT, 'apps', 'mordfin', 'bmw_audio'));
 const tinyh264 = require(path.join(ROOT, 'apps', 'mordfin', 'tinyh264_wasm'));
@@ -959,6 +959,81 @@ function httpJson(port, method, urlPath, bodyObj) {
         assert.strictEqual(fmtTime(65), '1:05');
         assert.strictEqual(fmtTime(3661), '1:01:01');
         assert.strictEqual(fmtDuration(5400 * 10000000), '1h 30m');
+    });
+
+    await test('tracks & quality v1.7: audio/subtitle track switching and live quality change URLs', async () => {
+        // 1. extractMediaTracks parses Audio & Subtitle streams cleanly
+        const sources = [{
+            Id: 'ms-v1',
+            MediaStreams: [
+                { Index: 0, Type: 'Video', Codec: 'h264' },
+                { Index: 1, Type: 'Audio', Language: 'eng', Codec: 'ac3', Channels: 6, IsDefault: true, DisplayTitle: 'English - AC3 5.1' },
+                { Index: 2, Type: 'Audio', Language: 'heb', Codec: 'aac', Channels: 2 },
+                { Index: 3, Type: 'Subtitle', Language: 'eng', Codec: 'subrip', DisplayTitle: 'English (SRT)' },
+                { Index: 4, Type: 'Subtitle', Language: 'heb', Codec: 'subrip', IsForced: true },
+            ],
+        }];
+        const extracted = extractMediaTracks(sources);
+        assert.strictEqual(extracted.audio.length, 2);
+        assert.strictEqual(extracted.subs.length, 2);
+        assert.strictEqual(extracted.audio[0].label, 'English - AC3 5.1');
+        assert(extracted.audio[1].label.indexOf('Hebrew') === 0, 'falls back to readable Hebrew label');
+        assert(extracted.subs[1].label.indexOf('Hebrew') === 0 && extracted.subs[1].label.indexOf('Forced') > 0);
+
+        // 2. Switching audio track, subtitle track, and quality restarts stream with matching Jellyfin params
+        const reqs = [];
+        const srv = http.createServer((req, res) => {
+            const u = require('url').parse(req.url, true);
+            reqs.push({ pathname: u.pathname, query: u.query });
+            if (u.pathname.indexOf('/Audio/') === 0) {
+                res.writeHead(200, { 'Content-Type': 'audio/mpeg' });
+                res.end(Buffer.alloc(4096, 0xaa));
+                return;
+            }
+            res.writeHead(200, { 'Content-Type': 'video/mp2t' });
+            res.end(Buffer.alloc(188 * 2, 0x00));
+        });
+        await new Promise((r) => srv.listen(0, '127.0.0.1', r));
+        const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'mordfin-trk-'));
+        const cfg = new MordfinConfig(tmp);
+        cfg.setSession('http://127.0.0.1:' + srv.address().port, { AccessToken: 'T', User: { Id: 'U', Name: 'm' } }, { ServerName: 'JF' });
+        const jf = new JellyfinClient(cfg);
+        const settingsMap = { videoQuality: '720p', maxBitrate: '4000000', audioBitrate: '320000', audioOutput: 'bmw', transcode: 'auto' };
+        const mockSignals = {
+            _mockBmwAudio: true,
+            hasNative: () => true,
+            proxy: async (iface) => ({ iface, isAvailable: async () => true, getValue: async () => [] }),
+            on: async () => {},
+            call: async (p, method) => (method === 'connect' ? { mainConnectionID: 12, amError: 'E_OK' } : { EntError: 'OK', amError: 'E_OK' }),
+        };
+        const fakeCtx = { log: { info() {}, warn() {}, error() {} }, settings: { get: (k) => settingsMap[k] }, signals: mockSignals, video() {} };
+        const player = new MordfinPlayer(fakeCtx, cfg, jf);
+        player.bmwAudio.connectSettleMs = 5;
+
+        const ep = { Id: 'ep-trk', Name: 'Track Ep', Type: 'Episode', RunTimeTicks: 1200 * 10000000, MediaSources: sources };
+        try {
+            player.play(ep, { startSec: 60 });
+            assert.strictEqual(player.audioStreamIndex, 1, 'auto-selects default audio stream index 1');
+            assert.strictEqual(player.subtitleStreamIndex, null, 'subtitles default to off');
+
+            player.setAudioTrack(2);
+            player.setSubtitleTrack(4);
+            settingsMap.videoQuality = '480p';
+            settingsMap.audioBitrate = '192000';
+            player.applyQualityChange();
+            await new Promise((r) => setTimeout(r, 120));
+
+            const lastAud = reqs.filter((r) => r.pathname.indexOf('/Audio/') === 0).pop();
+            const lastVid = reqs.filter((r) => r.pathname.indexOf('/Videos/ep-trk/stream.ts') === 0).pop();
+            assert(lastAud && lastAud.query.AudioStreamIndex === '2', 'audio track 2 passed to Jellyfin audio stream');
+            assert(lastAud && lastAud.query.AudioBitRate === '192000', '192 kbps audio bitrate applied live');
+            assert(lastVid && lastVid.query.SubtitleStreamIndex === '4' && lastVid.query.SubtitleMethod === 'Encode', 'subtitle track 4 burned via Encode');
+            assert(lastVid && lastVid.query.MaxWidth === '512', '480p WASM tier uses 512x288');
+        } finally {
+            player.stop();
+            await new Promise((r) => setTimeout(r, 40));
+            srv.close();
+        }
     });
 
     console.log('Mordfin tests complete: ' + passed + ' passed.');

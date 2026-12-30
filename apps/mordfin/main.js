@@ -174,6 +174,71 @@ function uiButton(cv, x, y, w, h, label, onClick, opts) {
     }
 }
 
+function drawIcon(cv, kind, cx, cy, col) {
+    if (kind === 'play') {
+        cv.fill([[cx - 5, cy - 9], [cx + 9, cy], [cx - 5, cy + 9]], col);
+    } else if (kind === 'pause') {
+        cv.roundRect(cx - 7, cy - 9, 4.5, 18, 1.5, col);
+        cv.roundRect(cx + 2.5, cy - 9, 4.5, 18, 1.5, col);
+    } else if (kind === 'prev') {
+        cv.roundRect(cx - 10, cy - 8, 3, 16, 1, col);
+        cv.fill([[cx - 6, cy], [cx + 8, cy - 8], [cx + 8, cy + 8]], col);
+    } else if (kind === 'next') {
+        cv.fill([[cx - 8, cy - 8], [cx + 6, cy], [cx - 8, cy + 8]], col);
+        cv.roundRect(cx + 7, cy - 8, 3, 16, 1, col);
+    } else if (kind === 'stop') {
+        cv.roundRect(cx - 7, cy - 7, 14, 14, 2, col);
+    } else if (kind === 'fullscreen') {
+        const s = 8, l = 5, w = 2.2;
+        cv.line(cx - s, cy - s, cx - s + l, cy - s, w, col);
+        cv.line(cx - s, cy - s, cx - s, cy - s + l, w, col);
+        cv.line(cx + s, cy - s, cx + s - l, cy - s, w, col);
+        cv.line(cx + s, cy - s, cx + s, cy - s + l, w, col);
+        cv.line(cx - s, cy + s, cx - s + l, cy + s, w, col);
+        cv.line(cx - s, cy + s, cx - s, cy + s - l, w, col);
+        cv.line(cx + s, cy + s, cx + s - l, cy + s, w, col);
+        cv.line(cx + s, cy + s, cx + s, cy + s - l, w, col);
+    } else if (kind === 'exitfull') {
+        const s = 3, e = 9, w = 2.2;
+        cv.line(cx - e, cy - s, cx - s, cy - s, w, col);
+        cv.line(cx - s, cy - e, cx - s, cy - s, w, col);
+        cv.line(cx + s, cy - s, cx + e, cy - s, w, col);
+        cv.line(cx + s, cy - e, cx + s, cy - s, w, col);
+        cv.line(cx - e, cy + s, cx - s, cy + s, w, col);
+        cv.line(cx - s, cy + s, cx - s, cy + e, w, col);
+        cv.line(cx + s, cy + s, cx + e, cy + s, w, col);
+        cv.line(cx + s, cy + s, cx + s, cy + e, w, col);
+    }
+}
+
+function uiIconButton(cv, x, y, w, h, icon, onClick, opts) {
+    opts = opts || {};
+    const r = opts.r != null ? opts.r : 8;
+    const dim = !!opts.busy;
+    const focused = !!opts.focused;
+    let fg = TEXT;
+
+    if (opts.primary) {
+        cv.roundRect(x, y, w, h, r, dim ? withAlpha('#ffffff', 0.35) : '#f5f7fa');
+        if (focused) cv.strokeRoundRect(x, y, w, h, r, 2, ACCENT);
+        fg = '#090b0f';
+    } else if (opts.color) {
+        const col = opts.color;
+        cv.roundRect(x, y, w, h, r, withAlpha(col, dim ? 0.08 : (focused ? 0.28 : 0.15)));
+        cv.strokeRoundRect(x, y, w, h, r, focused ? 2 : 1, withAlpha(col, dim ? 0.22 : (focused ? 0.9 : 0.40)));
+        fg = dim ? withAlpha(col, 0.5) : col;
+    } else {
+        cv.roundRect(x, y, w, h, r, focused ? '#2a3346' : SURFACE_BTN);
+        cv.strokeRoundRect(x, y, w, h, r, focused ? 2 : 1, focused ? '#ffffff' : BORDER_STRONG);
+        fg = dim ? withAlpha(TEXT, 0.45) : TEXT;
+    }
+
+    drawIcon(cv, icon, x + w / 2, y + h / 2, fg);
+    if (cv.own && onClick && !dim) {
+        cv.target(x, y, w, h, onClick, opts.key || ('icon:' + icon), r);
+    }
+}
+
 mgu.run({
     async start(ctx) {
         const { ui, settings, log, dataDir } = ctx;
@@ -725,6 +790,231 @@ mgu.run({
             kick();
         }
 
+        /* ---------------- In-Player Audio & Subtitles Picker Sheet ---------------- */
+        function tracksSheet() {
+            let focus = 0;
+            let controller = false;
+            let lastTargets = [];
+
+            return {
+                title: 'Audio & Subtitles',
+                draw(r) {
+                    const fullH = 468 + (r.extra || 0);
+                    r.clear(BG);
+                    const p = player.snapshot();
+                    const targets = [];
+                    const addTarget = (x, y, w, h, act) => {
+                        const idx = targets.length;
+                        targets.push({ x, y, w, h, act });
+                        return controller && focus === idx;
+                    };
+
+                    // Left panel: Audio Tracks
+                    surfacePanel(r, 24, TOP, 766, fullH, 'Audio Track', 12);
+                    const aList = (p.audioTracks && p.audioTracks.length)
+                        ? p.audioTracks
+                        : [{ index: null, label: 'Default Audio Track' }];
+                    const maxRows = Math.max(1, Math.floor((fullH - 76) / 56));
+                    aList.slice(0, maxRows).forEach((tr, i) => {
+                        const ry = TOP + 56 + i * 56;
+                        const active = tr.index === p.audioStreamIndex || (p.audioStreamIndex === null && i === 0);
+                        const on = addTarget(44, ry, 726, 48, () => {
+                            player.setAudioTrack(tr.index);
+                            state.osdAt = Date.now();
+                            kick();
+                            return 'close';
+                        });
+                        surfaceCard(r, 44, ry, 726, 48, 8, (on || active) ? ACCENT : null);
+                        r.circle(66, ry + 24, active ? 6 : 4, active ? ACCENT : withAlpha('#ffffff', 0.2));
+                        r.text(clipText(r, tr.label, 18, 600, { font: active ? 'bold' : 'label' }), 86, ry + 30, 18, active ? TEXT : DIM, { font: active ? 'bold' : 'label' });
+                        if (active) r.text('ACTIVE', 752, ry + 29, 13, ACCENT, { align: 'right', font: 'bold' });
+                    });
+
+                    // Right panel: Subtitles
+                    surfacePanel(r, 810, TOP, 766, fullH, 'Subtitles', 12);
+                    const doneOn = addTarget(1432, TOP + 10, 124, 34, () => 'close');
+                    uiButton(r, 1432, TOP + 10, 124, 34, 'Done', null, { focused: doneOn });
+
+                    const sList = [{ index: null, label: 'Off (No Subtitles)' }].concat(p.subtitleTracks || []);
+                    sList.slice(0, maxRows).forEach((tr, i) => {
+                        const ry = TOP + 56 + i * 56;
+                        const active = tr.index === p.subtitleStreamIndex;
+                        const on = addTarget(830, ry, 726, 48, () => {
+                            player.setSubtitleTrack(tr.index);
+                            state.osdAt = Date.now();
+                            kick();
+                            return 'close';
+                        });
+                        surfaceCard(r, 830, ry, 726, 48, 8, (on || active) ? ACCENT : null);
+                        r.circle(852, ry + 24, active ? 6 : 4, active ? ACCENT : withAlpha('#ffffff', 0.2));
+                        r.text(clipText(r, tr.label, 18, 600, { font: active ? 'bold' : 'label' }), 872, ry + 30, 18, active ? TEXT : DIM, { font: active ? 'bold' : 'label' });
+                        if (active) r.text('ACTIVE', 1538, ry + 29, 13, ACCENT, { align: 'right', font: 'bold' });
+                    });
+                    if (!p.subtitleTracks || !p.subtitleTracks.length) {
+                        r.text('No subtitle tracks reported for this video', 1193, TOP + 148, 16, DIM, { align: 'center' });
+                    }
+
+                    lastTargets = targets;
+                    if (focus >= targets.length) focus = Math.max(0, targets.length - 1);
+                    return targets;
+                },
+                move(d) {
+                    controller = true;
+                    const n = Math.max(1, lastTargets.length);
+                    focus = (focus + d + n * 10) % n;
+                },
+                press() {
+                    controller = true;
+                    const t0 = lastTargets[focus];
+                    return t0 && t0.act ? t0.act() : null;
+                },
+                back() { return 'close'; },
+                top() { return focus === 0; },
+            };
+        }
+
+        /* ---------------- In-Player Video & Audio Quality Picker Sheet ---------------- */
+        function qualitySheet(isVideo) {
+            let focus = 0;
+            let controller = false;
+            let lastTargets = [];
+
+            const vidOpts = [
+                { val: '1080p', label: '1080p · High Detail', sub: '768x432 WASM / 1080p FFmpeg' },
+                { val: '720p', label: '720p · Recommended', sub: '640x360 WASM · Smooth 24 fps' },
+                { val: '480p', label: '480p · Fast', sub: '512x288 WASM · Quick buffer' },
+                { val: '360p', label: '360p · Low Data', sub: '480x270 WASM · Cellular friendly' },
+                { val: 'audio', label: 'Audio Only', sub: 'Music/driving mode · No video' },
+            ];
+            const brOpts = [
+                { val: '1500000', label: '1.5 Mbps' },
+                { val: '4000000', label: '4 Mbps' },
+                { val: '8000000', label: '8 Mbps' },
+                { val: '16000000', label: '16 Mbps' },
+            ];
+            const audOpts = [
+                { val: '320000', label: '320 kbps · Maximum', sub: 'Highest fidelity CBR MP3' },
+                { val: '256000', label: '256 kbps · High', sub: 'Rich audio, faster buffer' },
+                { val: '192000', label: '192 kbps · Balanced', sub: 'Great quality & cellular speed' },
+                { val: '128000', label: '128 kbps · Low Data', sub: 'Instant start on weak signal' },
+            ];
+
+            return {
+                title: isVideo ? 'Playback Quality' : 'Audio Quality',
+                draw(r) {
+                    const fullH = 468 + (r.extra || 0);
+                    r.clear(BG);
+                    const curVq = settings.get('videoQuality') || '720p';
+                    const curBr = String(settings.get('maxBitrate') || '4000000');
+                    const curAb = String(settings.get('audioBitrate') || '320000');
+                    const targets = [];
+                    const addTarget = (x, y, w, h, act) => {
+                        const idx = targets.length;
+                        targets.push({ x, y, w, h, act });
+                        return controller && focus === idx;
+                    };
+
+                    if (isVideo) {
+                        // Left panel: Video Quality + Max Bitrate
+                        surfacePanel(r, 24, TOP, 766, fullH, 'Video Quality', 12);
+                        vidOpts.forEach((o, i) => {
+                            const ry = TOP + 54 + i * 58;
+                            const active = curVq === o.val;
+                            const on = addTarget(44, ry, 726, 50, () => {
+                                settings.set('videoQuality', o.val, 'user');
+                                player.applyQualityChange();
+                                state.osdAt = Date.now();
+                                kick();
+                                return 'close';
+                            });
+                            surfaceCard(r, 44, ry, 726, 50, 8, (on || active) ? ACCENT : null);
+                            r.circle(66, ry + 25, active ? 6 : 4, active ? ACCENT : withAlpha('#ffffff', 0.2));
+                            r.text(o.label, 86, ry + 23, 18, active ? TEXT : DIM, { font: active ? 'bold' : 'label' });
+                            r.text(o.sub, 86, ry + 42, 13, DIM);
+                            if (active) r.text('ACTIVE', 752, ry + 30, 13, ACCENT, { align: 'right', font: 'bold' });
+                        });
+
+                        // Max Bitrate strip at bottom of Video panel
+                        const by = TOP + 358;
+                        r.text('MAX VIDEO BITRATE', 46, by, 13, DIM, { font: 'bold' });
+                        const bw = 172;
+                        brOpts.forEach((b, i) => {
+                            const bx = 44 + i * (bw + 12);
+                            const active = curBr === b.val;
+                            const on = addTarget(bx, by + 12, bw, 40, () => {
+                                settings.set('maxBitrate', b.val, 'user');
+                                player.applyQualityChange();
+                                state.osdAt = Date.now();
+                                kick();
+                                return null;
+                            });
+                            uiButton(r, bx, by + 12, bw, 40, b.label, null, { primary: active, focused: on });
+                        });
+
+                        // Right panel: Audio Quality
+                        surfacePanel(r, 810, TOP, 766, fullH, 'Audio Quality (CBR MP3)', 12);
+                        const doneOn = addTarget(1432, TOP + 10, 124, 34, () => 'close');
+                        uiButton(r, 1432, TOP + 10, 124, 34, 'Done', null, { focused: doneOn });
+
+                        audOpts.forEach((o, i) => {
+                            const ry = TOP + 54 + i * 68;
+                            const active = curAb === o.val;
+                            const on = addTarget(830, ry, 726, 58, () => {
+                                settings.set('audioBitrate', o.val, 'user');
+                                player.applyQualityChange();
+                                state.osdAt = Date.now();
+                                kick();
+                                return 'close';
+                            });
+                            surfaceCard(r, 830, ry, 726, 58, 8, (on || active) ? ACCENT : null);
+                            r.circle(852, ry + 29, active ? 6 : 4, active ? ACCENT : withAlpha('#ffffff', 0.2));
+                            r.text(o.label, 872, ry + 26, 19, active ? TEXT : DIM, { font: active ? 'bold' : 'label' });
+                            r.text(o.sub, 872, ry + 47, 14, DIM);
+                            if (active) r.text('ACTIVE', 1538, ry + 34, 13, ACCENT, { align: 'right', font: 'bold' });
+                        });
+                    } else {
+                        // Music / Audio player: clean centered Audio Quality panel
+                        const pw = 920, px = (1600 - pw) / 2;
+                        surfacePanel(r, px, TOP, pw, fullH, 'Audio Quality (CBR MP3)', 12);
+                        const doneOn = addTarget(px + pw - 144, TOP + 10, 124, 34, () => 'close');
+                        uiButton(r, px + pw - 144, TOP + 10, 124, 34, 'Done', null, { focused: doneOn });
+
+                        audOpts.forEach((o, i) => {
+                            const ry = TOP + 64 + i * 78;
+                            const active = curAb === o.val;
+                            const on = addTarget(px + 24, ry, pw - 48, 66, () => {
+                                settings.set('audioBitrate', o.val, 'user');
+                                player.applyQualityChange();
+                                kick();
+                                return 'close';
+                            });
+                            surfaceCard(r, px + 24, ry, pw - 48, 66, 10, (on || active) ? ACCENT : null);
+                            r.circle(px + 48, ry + 33, active ? 6 : 4, active ? ACCENT : withAlpha('#ffffff', 0.2));
+                            r.text(o.label, px + 70, ry + 29, 20, active ? TEXT : DIM, { font: active ? 'bold' : 'label' });
+                            r.text(o.sub, px + 70, ry + 52, 15, DIM);
+                            if (active) r.text('ACTIVE', px + pw - 44, ry + 38, 14, ACCENT, { align: 'right', font: 'bold' });
+                        });
+                    }
+
+                    lastTargets = targets;
+                    if (focus >= targets.length) focus = Math.max(0, targets.length - 1);
+                    return targets;
+                },
+                move(d) {
+                    controller = true;
+                    const n = Math.max(1, lastTargets.length);
+                    focus = (focus + d + n * 10) % n;
+                },
+                press() {
+                    controller = true;
+                    const t0 = lastTargets[focus];
+                    return t0 && t0.act ? t0.act() : null;
+                },
+                back() { return 'close'; },
+                top() { return focus === 0; },
+            };
+        }
+
         // Put Jellyfin Server & Account right at the very top of Settings!
         ctx.settingsRow({
             first: true,
@@ -817,6 +1107,9 @@ mgu.run({
         settings.onChange((k) => {
             if (k === 'setupServer') syncSetupServer();
             if (k === 'parkedOnly') player.setDrivingState(parked.moving(), settings.get('parkedOnly') !== false);
+            if (k === 'videoQuality' || k === 'maxBitrate' || k === 'audioBitrate') {
+                player.applyQualityChange();
+            }
             kick();
         });
 
@@ -884,9 +1177,11 @@ mgu.run({
             if (frac > 0) cv.roundRect(88, y + h - 8, Math.max(6, 1066 * frac), 3, 1.5, ACCENT);
 
             if (cv.own) {
-                uiButton(cv, 1172, y + 10, 126, 36, p.state === 'playing' ? 'Pause' : 'Play', () => player.togglePause(), { key: 'miniPlay', primary: p.state === 'playing' });
-                uiButton(cv, 1308, y + 10, 122, 36, 'Open', () => { page = 3; state.osdVisible = true; state.osdAt = Date.now(); kick(); }, { key: 'miniOpen' });
-                uiButton(cv, 1440, y + 10, 120, 36, 'Stop', () => player.stop(), { key: 'miniStop', color: RED });
+                uiIconButton(cv, 1172, y + 10, 68, 36, p.state === 'playing' ? 'pause' : 'play', () => player.togglePause(), { key: 'miniPlay', primary: true });
+                uiButton(cv, 1250, y + 10, 122, 36, 'Open', () => { page = 3; state.osdVisible = true; state.osdAt = Date.now(); kick(); }, { key: 'miniOpen' });
+                uiIconButton(cv, 1382, y + 10, 62, 36, 'stop', () => player.stop(), { key: 'miniStop', color: RED });
+                const kbpsMini = Math.round((parseInt(settings.get('audioBitrate'), 10) || 320000) / 1000);
+                uiButton(cv, 1454, y + 10, 108, 36, kbpsMini + 'k', () => ctx.sheet(qualitySheet(player.isVideoItem(p.item))), { key: 'miniQual' });
             }
             if (cv.own) {
                 cv.target(24, y, 1136, h, () => { page = 3; state.osdVisible = true; state.osdAt = Date.now(); kick(); }, 'miniBarTap', r);
@@ -1357,20 +1652,26 @@ mgu.run({
                     const topY = isFs ? 14 : (vy + 12);
                     cv.roundRect(vx + padX, topY, vw - padX * 2, 52, 10, withAlpha(BG, 0.84));
                     cv.strokeRoundRect(vx + padX, topY, vw - padX * 2, 52, 10, 1, BORDER_STRONG);
-                    cv.text(clipText(cv, p.item.Name, 21, isFs ? 700 : 840, { font: 'bold' }), vx + padX + 20, topY + 33, 21, TEXT, { font: 'bold' });
+                    cv.text(clipText(cv, p.item.Name, 21, isFs ? 600 : 720, { font: 'bold' }), vx + padX + 20, topY + 33, 21, TEXT, { font: 'bold' });
                     const scaleLbl = scaleMode === 'fill' ? 'FILL' : scaleMode === 'zoom' ? 'ZOOM' : 'FIT';
-                    const metaRight = p.errorMsg
-                        ? clipText(cv, p.errorMsg, 16, 460)
-                        : ((p.fps ? (p.fps + ' fps · ') : '') + scaleLbl + ' · Audio: ' + p.audioBackend);
-                    const rightEdge = isFs && cv.own ? (vx + vw - padX - 306) : (vx + vw - padX - 20);
-                    cv.text(metaRight, rightEdge, topY + 32, 16, p.errorMsg ? AMBER : DIM, { align: 'right', font: 'num' });
+                    const vq = settings.get('videoQuality') || '720p';
+                    const aKbps = Math.round((parseInt(settings.get('audioBitrate'), 10) || 320000) / 1000);
+                    const vidTag = (p.videoW && p.videoH) ? (vq + ' (' + p.videoW + 'x' + p.videoH + ')') : vq;
+                    const metaParts = [vidTag];
+                    if (p.fps) metaParts.push(p.fps + ' fps');
+                    metaParts.push(scaleLbl);
+                    metaParts.push(aKbps + 'k ' + String(p.audioBackend || 'audio').toUpperCase());
+                    if (p.subtitleStreamIndex != null) metaParts.push('CC');
+                    const metaRight = p.errorMsg ? clipText(cv, p.errorMsg, 16, 560) : metaParts.join(' · ');
+                    const rightEdge = isFs && cv.own ? (vx + vw - padX - 216) : (vx + vw - padX - 20);
+                    cv.text(metaRight, rightEdge, topY + 32, 15, p.errorMsg ? AMBER : DIM, { align: 'right', font: 'num' });
                     if (isFs && cv.own) {
-                        uiButton(cv, vx + vw - padX - 292, topY + 8, 142, 36, hideLeft ? 'Left Bar: Off' : 'Left Bar: On', () => {
+                        uiButton(cv, vx + vw - padX - 202, topY + 8, 136, 36, hideLeft ? 'Left Bar: Off' : 'Left Bar: On', () => {
                             settings.set('hideLeftBar', !hideLeft, 'user');
                             state.osdAt = Date.now();
                             kick();
                         }, { key: 'fsLeftBar', color: hideLeft ? GREEN : null });
-                        uiButton(cv, vx + vw - padX - 140, topY + 8, 130, 36, 'Exit Full', () => {
+                        uiIconButton(cv, vx + vw - padX - 56, topY + 8, 46, 36, 'exitfull', () => {
                             state.fullscreen = false;
                             state.osdVisible = true;
                             state.osdAt = Date.now();
@@ -1392,6 +1693,10 @@ mgu.run({
                 : p.audioOnly && player.isVideoItem(p.item) ? 'Now Playing · Audio Only'
                 : 'Now Playing';
             surfacePanel(cv, 24, 44, leftW, fullH, titleText, 12);
+            const hdrKbps = Math.round((parseInt(settings.get('audioBitrate'), 10) || 320000) / 1000);
+            const hdrAud = String(p.audioBackend || 'bmw').toUpperCase();
+            const hdrVq = player.isVideoItem(p.item) ? ((settings.get('videoQuality') || '720p') + ' · ') : '';
+            cv.text(hdrVq + hdrKbps + ' kbps MP3 · ' + hdrAud, 24 + leftW - 22, 76, 15, DIM, { align: 'right', font: 'num' });
 
             if (p.drivingLocked) {
                 surfaceCard(cv, 46, 90, leftW - 44, 38, 8, AMBER);
@@ -1484,22 +1789,48 @@ mgu.run({
             const by = y + 42, bh = 42;
             const isVid = player.isVideoItem(p.item);
             const inVideoStage = isVid && !p.audioOnly && !state.showQueue;
+            const curVq = settings.get('videoQuality') || '720p';
+            const curKbps = Math.round((parseInt(settings.get('audioBitrate'), 10) || 320000) / 1000);
             if (cv.own) {
                 const btns = [
-                    { k: 'trPrev', lbl: 'Prev', w: 82, run: () => { state.osdAt = Date.now(); player.prev(); } },
-                    { k: 'trRw', lbl: '-15s', w: 82, run: () => { state.osdAt = Date.now(); player.seekBy(-15); } },
-                    { k: 'trPlay', lbl: p.state === 'playing' ? 'Pause' : 'Play', w: 124, primary: true, run: () => { state.osdAt = Date.now(); player.togglePause(); } },
-                    { k: 'trFw', lbl: '+30s', w: 82, run: () => { state.osdAt = Date.now(); player.seekBy(30); } },
-                    { k: 'trNext', lbl: 'Next', w: 82, run: () => { state.osdAt = Date.now(); player.next(); } },
+                    { k: 'trPrev', icon: 'prev', w: 54, run: () => { state.osdAt = Date.now(); player.prev(); } },
+                    { k: 'trRw', lbl: '-15s', w: 66, run: () => { state.osdAt = Date.now(); player.seekBy(-15); } },
+                    { k: 'trPlay', icon: p.state === 'playing' ? 'pause' : 'play', w: 76, primary: true, run: () => { state.osdAt = Date.now(); player.togglePause(); } },
+                    { k: 'trFw', lbl: '+30s', w: 66, run: () => { state.osdAt = Date.now(); player.seekBy(30); } },
+                    { k: 'trNext', icon: 'next', w: 54, run: () => { state.osdAt = Date.now(); player.next(); } },
                 ];
+                if (isVid) {
+                    const hasSubs = p.subtitleStreamIndex != null;
+                    btns.push({
+                        k: 'trTracks',
+                        lbl: hasSubs ? 'CC · On' : 'Audio / CC',
+                        w: 108,
+                        color: hasSubs ? ACCENT : null,
+                        run: () => {
+                            state.osdAt = Date.now();
+                            ctx.sheet(tracksSheet());
+                            kick();
+                        },
+                    });
+                }
+                btns.push({
+                    k: 'trQual',
+                    lbl: (isVid && !p.audioOnly) ? curVq : (curKbps + 'k'),
+                    w: 78,
+                    run: () => {
+                        state.osdAt = Date.now();
+                        ctx.sheet(qualitySheet(isVid));
+                        kick();
+                    },
+                });
                 if (inVideoStage) {
                     const sm = videoScaleMode();
-                    const scaleLbl = sm === 'fill' ? 'Crop: Fill' : sm === 'zoom' ? 'Crop: Zoom' : 'Crop: Fit';
-                    btns.push({ k: 'trScale', lbl: scaleLbl, w: 126, color: sm !== 'fit' ? GREEN : null, run: () => cycleVideoScale() });
+                    const scaleLbl = sm === 'fill' ? 'Fill' : sm === 'zoom' ? 'Zoom' : 'Fit';
+                    btns.push({ k: 'trScale', lbl: scaleLbl, w: 68, color: sm !== 'fit' ? GREEN : null, run: () => cycleVideoScale() });
                     btns.push({
                         k: 'trFull',
-                        lbl: state.fullscreen ? 'Exit Full' : 'Full Screen',
-                        w: 132,
+                        icon: state.fullscreen ? 'exitfull' : 'fullscreen',
+                        w: 54,
                         color: state.fullscreen ? AMBER : ACCENT,
                         run: () => {
                             state.fullscreen = !state.fullscreen;
@@ -1512,23 +1843,23 @@ mgu.run({
                 if (isVid) {
                     btns.push({
                         k: 'trAudio',
-                        lbl: p.audioOnly ? (p.drivingLocked ? 'Driving' : 'Show Video') : 'Audio Only',
-                        w: 124,
+                        lbl: p.audioOnly ? (p.drivingLocked ? 'Driving' : 'Video') : 'Audio',
+                        w: 80,
                         color: p.audioOnly ? AMBER : ACCENT_PURPLE,
                         busy: p.drivingLocked,
                         run: () => { state.osdAt = Date.now(); player.toggleAudioOnly(); },
                     });
                     btns.push({
                         k: 'trQueue',
-                        lbl: state.showQueue ? 'Video' : 'Queue',
-                        w: 92,
+                        lbl: state.showQueue ? 'Stage' : 'Queue',
+                        w: 76,
                         run: () => { state.showQueue = !state.showQueue; if (state.showQueue) state.fullscreen = false; kick(); },
                     });
                 }
                 btns.push({
                     k: 'trStop',
-                    lbl: 'Stop',
-                    w: 82,
+                    icon: 'stop',
+                    w: 54,
                     color: RED,
                     run: () => {
                         state.fullscreen = false;
@@ -1538,11 +1869,16 @@ mgu.run({
                     },
                 });
 
-                const totalW = btns.reduce((a, b) => a + b.w, 0) + (btns.length - 1) * 10;
+                const gap = 8;
+                const totalW = btns.reduce((a, b) => a + b.w, 0) + (btns.length - 1) * gap;
                 let bx = x + Math.max(0, (w - totalW) / 2);
                 btns.forEach((b) => {
-                    uiButton(cv, bx, by, b.w, bh, b.lbl, b.run, { key: b.k, primary: b.primary, color: b.color, busy: b.busy });
-                    bx += b.w + 10;
+                    if (b.icon) {
+                        uiIconButton(cv, bx, by, b.w, bh, b.icon, b.run, { key: b.k, primary: b.primary, color: b.color, busy: b.busy });
+                    } else {
+                        uiButton(cv, bx, by, b.w, bh, b.lbl, b.run, { key: b.k, primary: b.primary, color: b.color, busy: b.busy });
+                    }
+                    bx += b.w + gap;
                 });
             }
         }
