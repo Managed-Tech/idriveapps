@@ -165,32 +165,48 @@ class MockUdsProvider {
         const did = ((hi << 8) | lo).toString(16).toUpperCase().padStart(4, '0');
 
         if (did === 'F150') {
-            // Mock SGBD IDs (marked clearly as simulated)
-            return isVdp ? [0x62, 0xF1, 0x50, 0x0F, 0x76, 0x05] : [0x62, 0xF1, 0x50, 0x0F, 0x2D, 0x05];
+            return [0x62, 0xF1, 0x50, 0x0F, 0x1F, 0x50];
         }
         if (did === 'F189') {
-            const str = isVdp ? 'VDP_G05_SIM_01' : 'EHC_G05_SIM_01';
+            const str = 'VDP_G05_SIM_01';
             return [0x62, 0xF1, 0x89].concat(str.split('').map((c) => c.charCodeAt(0)));
         }
-        if (did === 'D901' && isVdp) {
+        if (did === 'DC07' || did === 'D904') {
+            // ~2500 mV at 0 mm, ~18 mV/mm (mirrors real G05 DC07 voltages)
+            return [0x62, hi, lo]
+                .concat(uint16BE(2500 + this.corners.fl * 18))
+                .concat(uint16BE(2500 + this.corners.fr * 18))
+                .concat(uint16BE(2500 + this.corners.rl * 18))
+                .concat(uint16BE(2500 + this.corners.rr * 18));
+        }
+        if (did === 'DC08') {
+            return [0x62, 0xDC, 0x08]
+                .concat(uint16BE(5048))
+                .concat(uint16BE(5048))
+                .concat(uint16BE(4995))
+                .concat(uint16BE(4995));
+        }
+        if (did === 'DC06') {
+            return [0x62, 0xDC, 0x06]
+                .concat(int16BE(this.corners.fl * 10))
+                .concat(int16BE(this.corners.fr * 10))
+                .concat(int16BE(this.corners.rl * 10))
+                .concat(int16BE(this.corners.rr * 10));
+        }
+        if (did === '4000') {
+            return [0x62, 0x40, 0x00, 0x01, this.activeLevel, this.targetLevel, leveling ? 0x01 : 0x00, 0x00, 0x00, 0x00, 0x00];
+        }
+        if (did === 'D901') {
             return [0x62, 0xD9, 0x01]
                 .concat(int16BE(this.corners.fl * 10))
                 .concat(int16BE(this.corners.fr * 10))
                 .concat(int16BE(this.corners.rl * 10))
                 .concat(int16BE(this.corners.rr * 10));
         }
-        if (did === 'D904' && isVdp) {
-            // ~2500 mV at 0 mm, ~18 mV/mm
-            return [0x62, 0xD9, 0x04]
-                .concat(uint16BE(2500 + this.corners.fl * 18))
-                .concat(uint16BE(2500 + this.corners.fr * 18))
-                .concat(uint16BE(2500 + this.corners.rl * 18))
-                .concat(uint16BE(2500 + this.corners.rr * 18));
-        }
-        if (did === 'D902' && isEhc) {
+        if (did === 'D902') {
             return [0x62, 0xD9, 0x02, this.activeLevel, this.targetLevel, leveling ? 0x01 : 0x00];
         }
-        if (did === 'D903' && isEhc) {
+        if (did === 'D903') {
             return [0x62, 0xD9, 0x03]
                 .concat(uint16BE(this.pressureBar * 100))
                 .concat([Math.round(this.compTempC + 40), leveling ? 0x02 : 0x00]);

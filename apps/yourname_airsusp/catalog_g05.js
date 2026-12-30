@@ -17,19 +17,21 @@ const { hex, NRC } = require('./kit/diag');
 const ECUS = {
     VDP: {
         key: 'VDP',
-        name: 'VDP (Vertical Dynamic Platform)',
+        name: 'VDP (Vertical Dynamic Platform + Air Susp)',
         short: 'VDP',
-        address: 0x76, // Confirmed in kit/runtime/ecus.js (0x76: VDP dampers)
+        address: 0x76, // Confirmed live on 2019 G05 (SGBD 0F1F50)
         verified: true,
-        note: '4-corner ride height sensors and vertical dynamics platform',
+        sgbd: '0F1F50',
+        note: 'Confirmed live on 2019 G05: 4-corner ride height sensors + integrated 2-axle air suspension',
     },
     EHC: {
         key: 'EHC',
-        name: 'EHC (Electronic Ride Height Control)',
+        name: 'EHC (Integrated in VDP 0x76)',
         short: 'EHC',
-        address: 0x2D, // UNVERIFIED on 2019 G05 (may be integrated in VDP 0x76 or separate EHC address)
-        verified: false,
-        note: 'UNVERIFIED address: verify via 22 F1 50 functional discovery on live G05',
+        address: 0x76, // Confirmed on 2019 G05: no separate 0x2D ECU; integrated in VDP 0x76
+        verified: true,
+        integrated: true,
+        note: 'No separate 0x2D ECU on 2019 G05 (31-ECU 22 F1 50 scan); handled by VDP 0x76',
     },
 };
 
@@ -106,6 +108,64 @@ const DIDS = {
             if (!payload || !payload.length) return { ok: false, error: 'Empty SW version' };
             const ascii = payload.map((b) => (b >= 32 && b <= 126 ? String.fromCharCode(b) : '.')).join('').trim();
             return { ok: true, values: { version: ascii }, summary: ascii || bytesToHex(payload) };
+        },
+    },
+    'DC07': {
+        did: 'DC07',
+        ecu: 'VDP',
+        name: 'Ride Height Sensor Voltages 4-Corner (mV)',
+        verified: true,
+        minBytes: 8,
+        decode(payload) {
+            if (!payload || payload.length < 8) return { ok: false, error: 'Expected >= 8 bytes' };
+            const fl = readInt(payload, 0, 2, false, false);
+            const fr = readInt(payload, 2, 2, false, false);
+            const rl = readInt(payload, 4, 2, false, false);
+            const rr = readInt(payload, 6, 2, false, false);
+            return {
+                ok: true,
+                values: { fl, fr, rl, rr },
+                summary: `${fl}/${fr}/${rl}/${rr} mV`,
+            };
+        },
+    },
+    'DC08': {
+        did: 'DC08',
+        ecu: 'VDP',
+        name: 'Ride Height Sensor 5V Supply (mV)',
+        verified: true,
+        minBytes: 8,
+        decode(payload) {
+            if (!payload || payload.length < 8) return { ok: false, error: 'Expected >= 8 bytes' };
+            const fl = readInt(payload, 0, 2, false, false);
+            const fr = readInt(payload, 2, 2, false, false);
+            const rl = readInt(payload, 4, 2, false, false);
+            const rr = readInt(payload, 6, 2, false, false);
+            return {
+                ok: true,
+                values: { fl, fr, rl, rr },
+                summary: `${(fl / 1000).toFixed(2)}/${(fr / 1000).toFixed(2)}/${(rl / 1000).toFixed(2)}/${(rr / 1000).toFixed(2)} V`,
+            };
+        },
+    },
+    'DC06': {
+        did: 'DC06',
+        ecu: 'VDP',
+        name: 'VDP 4-Corner Channel DC06',
+        verified: false,
+        tag: 'UNVERIFIED',
+        minBytes: 8,
+        decode(payload) {
+            if (!payload || payload.length < 8) return { ok: false, error: 'Expected >= 8 bytes' };
+            const fl = readInt(payload, 0, 2, false, true);
+            const fr = readInt(payload, 2, 2, false, true);
+            const rl = readInt(payload, 4, 2, false, true);
+            const rr = readInt(payload, 6, 2, false, true);
+            return {
+                ok: true,
+                values: { fl, fr, rl, rr },
+                summary: `${fl}/${fr}/${rl}/${rr}`,
+            };
         },
     },
     'D901': {
@@ -210,6 +270,13 @@ function didRange(start, end) {
     for (let v = start; v <= end; v++) out.push(v.toString(16).toUpperCase().padStart(4, '0'));
     return out;
 }
+
+// Targeted 22-DID set on VDP 0x76 (0F1F50) for fast ~3.5s Before/After Level-Move diffing.
+const DIFF_DIDS = [
+    'DC00', 'DC01', 'DC02', 'DC03', 'DC04', 'DC05', 'DC06', 'DC07',
+    'DC08', 'DC09', 'DC0A', 'DC0B', 'DC0C', 'DC0D', 'DC0E', 'DC0F',
+    'DD19', '4000', '4007', '4008', '400E', '400F',
+];
 
 // High-yield BMW CLAR VDP (0x76, SGBD 0F1F50) read-only 0x22 discovery candidates.
 const VDP_DISCOVERY_DIDS = [
@@ -320,6 +387,7 @@ module.exports = {
     NOMINAL_BASE_MM,
     DIDS,
     PROBE_LIST,
+    DIFF_DIDS,
     VDP_DISCOVERY_DIDS,
     decodeDidResponse,
     probeReadOnlyDids,

@@ -56,6 +56,7 @@ class AirSuspReader {
         this.live = {
             corners: { fl: null, fr: null, rl: null, rr: null },
             voltagesMv: { fl: null, fr: null, rl: null, rr: null },
+            supplyMv: { fl: null, fr: null, rl: null, rr: null },
             activeLevel: 3,
             targetLevel: 3,
             leveling: false,
@@ -64,10 +65,14 @@ class AirSuspReader {
             updatedAt: 0,
         };
 
-        this.records = {};       // "VDP:D901" -> latest decoded/raw record
+        this.records = {};       // "VDP:DC07" -> latest decoded/raw record
         this.probeResults = [];  // latest read-only DID discovery run
         this.discoveredEcus = []; // from functional 22 F1 50 scan
         this.discoveredDids = []; // positive 0x62 replies from VDP 0x22 scan
+        this.baseline = null;     // { at, dids: { [did]: number[] } } for Before/After Level-Move diff
+        this.diffResults = [];    // [{ did, bytes, summary, changes, beforeHex, afterHex }]
+        this.diffBusy = false;
+        this.diffStatus = '';
         this.ecuScanning = false;
         this.didScanning = false;
         this.didScanCancel = false;
@@ -185,8 +190,12 @@ class AirSuspReader {
                 this.live.corners = rec.values;
                 this.live.updatedAt = rec.at;
             }
-            if (ecuKey === 'VDP' && did === 'D904') {
+            if (ecuKey === 'VDP' && (did === 'DC07' || did === 'D904')) {
                 this.live.voltagesMv = rec.values;
+                this.live.updatedAt = rec.at;
+            }
+            if (ecuKey === 'VDP' && did === 'DC08') {
+                this.live.supplyMv = rec.values;
             }
             if (ecuKey === 'EHC' && did === 'D902') {
                 this.live.activeLevel = rec.values.activeLevel;
@@ -326,6 +335,112 @@ class AirSuspReader {
         }
     }
 
+    /**
+     * Step 1 of Before/After Level-Move Diff: read all DIFF_DIDS on VDP 0x76 at Normal height.
+     * Strictly read-only (0x22).
+     */
+    async captureBaseline() {
+        if (this.diffBusy || this.ecuScanning || this.didScanning) return null;
+        this.diffBusy = true;
+        this.diffStatus = 'Saving Normal baseline...';
+        const dids = {};
+        let count = 0;
+        try {
+            for (let i = 0; i < C.DIFF_DIDS.length; i++) {
+                const did = C.DIFF_DIDS[i];
+                const hi = parseInt(did.slice(0, 2), 16);
+                const lo = parseInt(did.slice(2, 4), 16);
+                this.diffStatus = 'Baseline ' + (i + 1) + '/' + C.DIFF_DIDS.length + '...';
+                const { uds } = await this._physicalRead('VDP', 0x22, [hi, lo]);
+                if (uds && uds[0] === 0x62 && uds[1] === hi && uds[2] === lo) {
+                    dids[did] = uds.slice(3);
+                    count++;
+                }
+                await sleep(25);
+            }
+            this.baseline = { at: Date.now(), dids };
+            this.diffResults = [];
+            this.diffStatus = 'Baseline saved (' + count + ' DIDs). Now raise/lower car & tap Compare.';
+            this.log.info('VDP baseline saved: ' + count + ' DIDs');
+            this.dumpSnapshot(null);
+            return this.baseline;
+        } finally {
+            this.diffBusy = false;
+        }
+    }
+
+    /**
+     * Step 2 of Before/After Level-Move Diff: re-read every positive baseline DID on VDP 0x76
+     * and highlight exact byte / int16 changes. Strictly read-only (0x22).
+     */
+    async compareAfterMove() {
+        if (this.diffBusy || this.ecuScanning || this.didScanning) return [];
+        if (!this.baseline || !Object.keys(this.baseline.dids).length) {
+            this.diffStatus = 'Tap "1. Save Normal" first!';
+            return [];
+        }
+        this.diffBusy = true;
+        const keys = Object.keys(this.baseline.dids);
+        const diffs = [];
+        try {
+            for (let i = 0; i < keys.length; i++) {
+                const did = keys[i];
+                const hi = parseInt(did.slice(0, 2), 16);
+                const lo = parseInt(did.slice(2, 4), 16);
+                this.diffStatus = 'Comparing ' + (i + 1) + '/' + keys.length + '...';
+                const { uds } = await this._physicalRead('VDP', 0x22, [hi, lo]);
+                if (uds && uds[0] === 0x62 && uds[1] === hi && uds[2] === lo) {
+                    const before = this.baseline.dids[did];
+                    const after = uds.slice(3);
+                    const changedOffsets = [];
+                    const n = Math.min(before.length, after.length);
+                    for (let j = 0; j < n; j++) {
+                        if (before[j] !== after[j]) changedOffsets.push(j);
+                    }
+                    if (changedOffsets.length || before.length !== after.length) {
+                        // Summarize up to 4 changed byte/word positions cleanly for the screen
+                        let summary = '';
+                        if (after.length === 8) {
+                            // 4 x uint16 BE deltas (e.g. DC06 / DC07)
+                            const parts = [];
+                            for (let c = 0; c < 4; c++) {
+                                const v0 = (before[c * 2] << 8) | before[c * 2 + 1];
+                                const v1 = (after[c * 2] << 8) | after[c * 2 + 1];
+                                const d = v1 - v0;
+                                parts.push((d >= 0 ? '+' : '') + d);
+                            }
+                            summary = '4x16b: ' + parts.join(' / ');
+                        } else {
+                            summary = changedOffsets.slice(0, 4).map((o) =>
+                                '@' + o + ':' + hex(before[o], 2) + '>' + hex(after[o], 2)
+                            ).join(' ');
+                            if (changedOffsets.length > 4) summary += ' (+' + (changedOffsets.length - 4) + ')';
+                        }
+                        diffs.push({
+                            did,
+                            bytes: after.length,
+                            changedCount: changedOffsets.length,
+                            changedOffsets,
+                            summary,
+                            beforeHex: C.bytesToHex(before),
+                            afterHex: C.bytesToHex(after),
+                        });
+                        this.log.info('VDP DIFF ' + did + ' (' + after.length + 'B): ' + summary);
+                    }
+                }
+                await sleep(25);
+            }
+            this.diffResults = diffs;
+            this.diffStatus = diffs.length
+                ? (diffs.length + ' DIDs changed after move (saved)')
+                : 'No bytes changed — did the car move?';
+            this.dumpSnapshot(null);
+            return diffs;
+        } finally {
+            this.diffBusy = false;
+        }
+    }
+
     cancelScan() {
         this.didScanCancel = true;
     }
@@ -362,6 +477,14 @@ class AirSuspReader {
             probeResults: this.probeResults,
             discoveredEcus: this.discoveredEcus,
             discoveredDids: this.discoveredDids,
+            baseline: this.baseline ? {
+                at: this.baseline.at,
+                dids: Object.keys(this.baseline.dids).reduce((acc, k) => {
+                    acc[k] = C.bytesToHex(this.baseline.dids[k]);
+                    return acc;
+                }, {}),
+            } : null,
+            diffResults: this.diffResults,
         };
         try {
             try { fs.mkdirSync(this.ctx.dataDir); } catch (mkErr) { if (mkErr.code !== 'EEXIST') throw mkErr; }
@@ -383,7 +506,7 @@ class AirSuspReader {
         let didId = false;
         while (this.running) {
             if (!this.visible) { await sleep(300); continue; }
-            if (this.probing || this.ecuScanning || this.didScanning) { await sleep(200); continue; }
+            if (this.probing || this.ecuScanning || this.didScanning || this.diffBusy) { await sleep(200); continue; }
 
             const mock = this.isMock();
             if (!mock && (!this.diag || !this.diag.available || !this.diag.p)) {
@@ -394,18 +517,21 @@ class AirSuspReader {
             try {
                 if (!didId) {
                     await this.readDid('VDP', 'F150');
-                    await this.readDid('EHC', 'F150');
                     didId = true;
                 }
-                await this.readDid('VDP', 'D901');
-                await this.readDid('EHC', 'D902');
-                await this.readDid('EHC', 'D903');
+                // Live verified VDP 0x76 sensor reads (no more wasted 1.8s timeouts to absent 0x2D!)
+                await this.readDid('VDP', 'DC07');
+                await this.readDid('VDP', 'DC08');
+                if (mock) {
+                    await this.readDid('VDP', 'D901');
+                    await this.readDid('VDP', 'D902');
+                    await this.readDid('VDP', 'D903');
+                }
 
                 const now = Date.now();
                 if (now - this.lastDtcPollAt > 15000) {
                     this.lastDtcPollAt = now;
                     await this.readDtcs('VDP');
-                    await this.readDtcs('EHC');
                 }
             } catch (e) {
                 this.log.warn('airsusp poll: ' + (e.message || e));

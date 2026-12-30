@@ -98,7 +98,7 @@ mgu.run({
 
         /* ---------- Drawing Helpers ---------- */
 
-        function drawCornerCard(cv, t, x, y, w, h, label, offsetMm, targetOffsetMm, wheelSide) {
+        function drawCornerCard(cv, t, x, y, w, h, label, offsetMm, targetOffsetMm, wheelSide, mvVal) {
             const absMm = isNum(offsetMm) ? C.NOMINAL_BASE_MM + offsetMm : null;
             const deltaMm = isNum(offsetMm) ? offsetMm - targetOffsetMm : null;
             const smOffset = G.smooth('corner:' + label, isNum(offsetMm) ? offsetMm : 0, 12);
@@ -110,14 +110,20 @@ mgu.run({
             // Corner title + delta from target (pure ASCII so BMW Latin font never shows '?')
             const textX = wheelSide === 'right' ? x + 36 : x + 16;
             cv.text(label, textX, y + 32, 24, BLUE, { font: 'bold' });
-            cv.text(isNum(deltaMm) ? 'DEV ' + fmtSigned(deltaMm) + ' mm' : 'DEV --', x + w - 16, y + 32, 19, deltaCol, { align: 'right', font: 'bold' });
+            cv.text(isNum(deltaMm) ? 'DEV ' + fmtSigned(deltaMm) + ' mm' : (isNum(mvVal) ? mvVal + ' mV' : 'DEV --'),
+                x + w - 16, y + 32, 19, isNum(deltaMm) ? deltaCol : GREEN, { align: 'right', font: 'bold' });
 
-            // Main ride height readout (mm)
-            cv.text(fmtMm(absMm), textX, y + 92, 46, t.text, { font: 'num' });
-            cv.text('mm', textX + cv.textWidth(fmtMm(absMm), 46, { font: 'num' }) + 8, y + 90, 20, t.dim);
+            // Main ride height readout (mm if calibrated, else live DC07 sensor mV on real car!)
+            const mainVal = isNum(absMm) ? fmtMm(absMm) : (isNum(mvVal) ? String(mvVal) : '--');
+            const mainUnit = isNum(absMm) ? 'mm' : (isNum(mvVal) ? 'mV' : 'mm');
+            cv.text(mainVal, textX, y + 92, 46, t.text, { font: 'num' });
+            cv.text(mainUnit, textX + cv.textWidth(mainVal, 46, { font: 'num' }) + 8, y + 90, 20, t.dim);
 
-            // Offset from nominal Normal (0 mm)
-            cv.text('Offset ' + fmtSigned(offsetMm) + ' mm', textX, y + 126, 18, t.dim);
+            // Offset from nominal Normal (0 mm) or live DC07 tag
+            const subLine = isNum(offsetMm)
+                ? ('Offset ' + fmtSigned(offsetMm) + ' mm')
+                : (isNum(mvVal) ? 'Live VDP DC07 sensor' : 'Waiting for VDP');
+            cv.text(subLine, textX, y + 126, 18, t.dim);
 
             // Vertical travel indicator bar (-65 .. +65 mm, with factory +/-40 mm ticks)
             const bx = wheelSide === 'left' ? x + w - 22 : x + 10;
@@ -224,10 +230,11 @@ mgu.run({
             const cw = 326, ch = 152;
             const topY = 114 + ex * 0.15;
             const botY = 324 + ex * 0.65;
-            drawCornerCard(cv, t, 46, topY, cw, ch, 'FL  Front Left', corners.fl, tgt.offsetMm, 'left');
-            drawCornerCard(cv, t, 696, topY, cw, ch, 'FR  Front Right', corners.fr, tgt.offsetMm, 'right');
-            drawCornerCard(cv, t, 46, botY, cw, ch, 'RL  Rear Left', corners.rl, tgt.offsetMm, 'left');
-            drawCornerCard(cv, t, 696, botY, cw, ch, 'RR  Rear Right', corners.rr, tgt.offsetMm, 'right');
+            const mv = reader.live.voltagesMv || {};
+            drawCornerCard(cv, t, 46, topY, cw, ch, 'FL  Front Left', corners.fl, tgt.offsetMm, 'left', mv.fl);
+            drawCornerCard(cv, t, 696, topY, cw, ch, 'FR  Front Right', corners.fr, tgt.offsetMm, 'right', mv.fr);
+            drawCornerCard(cv, t, 46, botY, cw, ch, 'RL  Rear Left', corners.rl, tgt.offsetMm, 'left', mv.rl);
+            drawCornerCard(cv, t, 696, botY, cw, ch, 'RR  Rear Right', corners.rr, tgt.offsetMm, 'right', mv.rr);
 
             // Right panel: Active Factory & Extended Levels (L6 .. L0)
             G.panel(cv, t, 1064, 44, 512, 468, 'Ride Height Level (EHC)');
@@ -388,23 +395,31 @@ mgu.run({
 
         /* ---------- Tab 3: Diagnostics & Raw Dump ---------- */
         function drawDiagnostics(cv, t, il) {
-            // Top row: VDP & EHC Reachability cards
-            const ecuList = [reader.ecus.VDP, reader.ecus.EHC];
-            ecuList.forEach((e, idx) => {
-                const x = 24 + idx * 788;
-                const tag = e.verified ? '' : '  [UNVERIFIED]';
-                G.panel(cv, t, x, 44, 764, 150, e.key + '  (0x' + hex(e.address, 2) + ')' + tag);
-                const statusTxt = e.online ? (reader.isMock() ? 'ONLINE · SIM' : 'ONLINE') : 'OFFLINE';
-                drawStatusPill(cv, t, x + 590, 56, statusTxt, e.online ? GREEN : RED);
+            // Top-left: VDP (0x76) Reachability card
+            const vdp = reader.ecus.VDP;
+            G.panel(cv, t, 24, 44, 764, 150, 'VDP (0x76) — Air Susp + Sensors');
+            const vdpStatus = vdp.online ? (reader.isMock() ? 'ONLINE · SIM' : 'ONLINE') : 'OFFLINE';
+            drawStatusPill(cv, t, 24 + 590, 56, vdpStatus, vdp.online ? GREEN : RED);
+            const latStr = isNum(vdp.lastLatencyMs) ? vdp.lastLatencyMs + ' ms' : '--';
+            cv.text('SGBD (F150): ' + (vdp.sgbd || '--'), 44, 128, 21, t.text);
+            cv.text('Latency: ' + latStr, 404, 128, 21, BLUE, { font: 'num' });
+            cv.text('DTCs: ' + vdp.dtcs.length, 768, 128, 21, vdp.dtcs.length ? AMBER : GREEN, { align: 'right', font: 'bold' });
+            cv.text('Last reply: ' + ageText(vdp.lastReplyAt), 44, 168, 19, t.dim);
+            cv.text('Read-only 0x22 / 0x19', 768, 168, 19, t.dim, { align: 'right' });
 
-                const latStr = isNum(e.lastLatencyMs) ? e.lastLatencyMs + ' ms' : '--';
-                cv.text('SGBD (F150): ' + (e.sgbd || '--'), x + 20, 128, 21, t.text);
-                cv.text('Latency: ' + latStr, x + 380, 128, 21, BLUE, { font: 'num' });
-                cv.text('DTCs: ' + e.dtcs.length, x + 744, 128, 21, e.dtcs.length ? AMBER : GREEN, { align: 'right', font: 'bold' });
-
-                cv.text('Last reply: ' + ageText(e.lastReplyAt), x + 20, 168, 19, t.dim);
-                cv.text(e.swVersion ? ('SW: ' + e.swVersion) : (e.lastError || 'Read-only 0x22 / 0x19'), x + 744, 168, 19, t.dim, { align: 'right' });
-            });
+            // Top-right: Live VDP DC07 / DC08 Sensor Voltages (Integrated EHC in 0x76)
+            G.panel(cv, t, 812, 44, 764, 150, 'VDP Live Sensors (DC07 / DC08)');
+            drawStatusPill(cv, t, 812 + 570, 56, 'INTEGRATED', BLUE);
+            const mv = reader.live.voltagesMv || {};
+            const sup = reader.live.supplyMv || {};
+            const mvTxt = isNum(mv.fl)
+                ? ('FL ' + mv.fl + '  FR ' + mv.fr + '  RL ' + mv.rl + '  RR ' + mv.rr + ' mV')
+                : 'Waiting for DC07 sensor mV...';
+            const supTxt = isNum(sup.fl)
+                ? ('5V Supply (DC08): ' + (sup.fl / 1000).toFixed(2) + 'V / ' + (sup.fr / 1000).toFixed(2) + 'V / ' + (sup.rl / 1000).toFixed(2) + 'V / ' + (sup.rr / 1000).toFixed(2) + 'V')
+                : 'No separate 0x2D EHC on 2019 G05 (all in 0x76)';
+            cv.text(mvTxt, 832, 128, 21, isNum(mv.fl) ? GREEN : t.dim, { font: 'num' });
+            cv.text(supTxt, 832, 168, 18, t.dim);
 
             // Bottom-left: Active Suspension DTCs (0x19 02 0C)
             G.panel(cv, t, 24, 212, 620, 300, 'Active Suspension DTCs (0x19 02 0C)');
@@ -424,17 +439,17 @@ mgu.run({
             }
             if (cv.own && reader.isMock()) {
                 G.button(cv, t, 44, 462 + ex, 210, 38, reader.mock.injectSampleDtc ? 'Clear Sim DTC' : 'Inject Sim DTC',
-                    () => { reader.mock.toggleSampleDtc(); reader.readDtcs('VDP'); reader.readDtcs('EHC'); }, { key: 'simDtc' });
+                    () => { reader.mock.toggleSampleDtc(); reader.readDtcs('VDP'); }, { key: 'simDtc' });
             }
 
-            // Bottom-right: Raw UDS Responses & Read-Only Discovery
-            const panelTitles = ['Raw UDS Responses & Snapshot', 'Discovered ECUs (22 F1 50)', 'VDP 0x76 Positive DIDs (0x22)'];
+            // Bottom-right: Before/After Level-Move Diff & Read-Only Discovery
+            const panelTitles = ['Before / After Level-Move Diff', 'Raw UDS Responses', 'Discovered ECUs (22 F1 50)', 'VDP 0x76 Positive DIDs'];
             G.panel(cv, t, 664, 212, 912, 300, panelTitles[diagView]);
 
             // View switcher pills along top-right of bottom-right panel
             if (cv.own) {
-                ['Raw', 'ECUs', 'DIDs'].forEach((lbl, idx) => {
-                    G.button(cv, t, 1272 + idx * 96, 224, 88, 34, lbl, () => { diagView = idx; }, {
+                ['Diff', 'Raw', 'ECUs', 'DIDs'].forEach((lbl, idx) => {
+                    G.button(cv, t, 1216 + idx * 88, 224, 80, 34, lbl, () => { diagView = idx; }, {
                         key: 'dv:' + idx,
                         primary: diagView === idx,
                     });
@@ -442,6 +457,27 @@ mgu.run({
             }
 
             if (diagView === 0) {
+                if (reader.diffBusy) {
+                    cv.text(reader.diffStatus || 'Reading VDP 0x76...', 1120, 348 + ex / 2, 23, AMBER, { align: 'center' });
+                } else if (reader.diffResults.length) {
+                    reader.diffResults.slice(0, 5).forEach((d, i) => {
+                        const y = 282 + i * 34;
+                        cv.text(d.did + ' (' + d.bytes + 'B)', 684, y, 18, GREEN, { font: 'num' });
+                        const s = d.summary.length > 48 ? d.summary.slice(0, 45) + '...' : d.summary;
+                        cv.text(s, 818, y, 18, t.text, { font: 'num' });
+                        cv.text(d.changedCount + 'B chg', 1556, y, 17, AMBER, { align: 'right', font: 'bold' });
+                    });
+                } else {
+                    const line1 = reader.baseline
+                        ? ('Baseline saved (' + Object.keys(reader.baseline.dids).length + ' DIDs)')
+                        : 'Step 1: Tap "1. Save Normal" at Normal height';
+                    const line2 = reader.baseline
+                        ? 'Now raise car UP (+20 mm) with console switch, then tap "2. Compare"'
+                        : 'Step 2: Raise car with factory switch, then tap "2. Compare"';
+                    cv.text(line1, 1120, 326 + ex / 2, 21, reader.baseline ? GREEN : t.text, { align: 'center', font: 'bold' });
+                    cv.text(line2, 1120, 364 + ex / 2, 18, t.dim, { align: 'center' });
+                }
+            } else if (diagView === 1) {
                 const keys = Object.keys(reader.records).slice(0, 5);
                 if (!keys.length) {
                     cv.text('No UDS responses recorded yet', 1120, 340 + ex / 2, 22, t.dim, { align: 'center' });
@@ -457,13 +493,12 @@ mgu.run({
                         cv.text(isNum(r.latencyMs) ? r.latencyMs + 'ms' : '--', 1556, y, 18, t.dim, { align: 'right', font: 'num' });
                     });
                 }
-            } else if (diagView === 1) {
+            } else if (diagView === 2) {
                 if (reader.ecuScanning) {
                     cv.text('Scanning all ECUs via 22 F1 50...', 1120, 348 + ex / 2, 23, AMBER, { align: 'center' });
                 } else if (!reader.discoveredEcus.length) {
-                    cv.text('Tap "Scan ECUs" to list all responding modules', 1120, 348 + ex / 2, 21, t.dim, { align: 'center' });
+                    cv.text('Tap "Scan ECUs" in Raw/ECUs to list responding modules', 1120, 348 + ex / 2, 20, t.dim, { align: 'center' });
                 } else {
-                    // 2 columns x 5 rows = up to 10 ECUs shown on screen (full list saved in snapshot)
                     reader.discoveredEcus.slice(0, 10).forEach((e, i) => {
                         const col = i < 5 ? 0 : 1;
                         const row = i % 5;
@@ -481,7 +516,7 @@ mgu.run({
                 if (reader.didScanning && !reader.discoveredDids.length) {
                     cv.text('Scanning VDP 0x76: ' + pr.done + ' / ' + pr.total + ' (found ' + pr.found + ')...', 1120, 348 + ex / 2, 22, AMBER, { align: 'center' });
                 } else if (!reader.discoveredDids.length) {
-                    cv.text('Tap "Scan VDP DIDs" to discover live 0x22 DIDs on 0x76', 1120, 348 + ex / 2, 21, t.dim, { align: 'center' });
+                    cv.text('Tap "Scan DIDs" to discover live 0x22 DIDs on 0x76', 1120, 348 + ex / 2, 21, t.dim, { align: 'center' });
                 } else {
                     const shown = reader.discoveredDids.slice(-5);
                     shown.forEach((d, i) => {
@@ -494,29 +529,22 @@ mgu.run({
                 }
             }
 
-            // Bottom action buttons + scan/dump status
+            // Bottom action buttons
             const by = 462 + ex;
             if (cv.own) {
-                G.button(cv, t, 684, by, 166, 38, reader.ecuScanning ? 'Scanning...' : 'Scan ECUs',
-                    () => { diagView = 1; reader.scanEcus(); }, { key: 'scanEcus', busy: reader.ecuScanning || reader.didScanning });
-                if (reader.didScanning) {
-                    G.button(cv, t, 862, by, 186, 38, 'Stop (' + reader.didScanProgress.done + '/' + reader.didScanProgress.total + ')',
-                        () => { reader.cancelScan(); }, { key: 'stopScan', color: AMBER, primary: true });
-                } else {
-                    G.button(cv, t, 862, by, 186, 38, 'Scan VDP DIDs',
-                        () => { diagView = 2; reader.scanVdpDids(); }, { key: 'scanDids', busy: reader.ecuScanning });
-                }
-                G.button(cv, t, 1060, by, 190, 38, 'Dump Snapshot',
+                G.button(cv, t, 684, by, 184, 38, '1. Save Normal',
+                    () => { diagView = 0; reader.captureBaseline(); }, { key: 'saveBase', busy: reader.diffBusy || reader.didScanning });
+                G.button(cv, t, 880, by, 176, 38, '2. Compare',
+                    () => { diagView = 0; reader.compareAfterMove(); }, { key: 'cmpMove', primary: !!reader.baseline, busy: reader.diffBusy || reader.didScanning || !reader.baseline });
+                G.button(cv, t, 1068, by, 150, 38, 'Dump JSON',
                     () => {
                         const res = reader.dumpSnapshot(il);
                         dumpStatus = res.ok ? 'Saved snapshot' : ('Error: ' + res.error);
-                    }, { key: 'dumpSnap', primary: true });
+                    }, { key: 'dumpSnap' });
             }
-            const pr = reader.didScanProgress;
-            const note = reader.didScanning
-                ? ('Found ' + pr.found + ' DIDs (' + pr.done + '/' + pr.total + ')')
-                : (dumpStatus || (reader.discoveredDids.length ? reader.discoveredDids.length + ' VDP DIDs found' : (reader.discoveredEcus.length ? reader.discoveredEcus.length + ' ECUs found' : '* = UNVERIFIED DID')));
-            cv.text(note, 1556, by + 26, 18, (reader.didScanning || dumpStatus) ? GREEN : t.dim, { align: 'right' });
+            const note = reader.diffStatus || dumpStatus || (reader.diffResults.length ? reader.diffResults.length + ' DIDs changed' : 'VDP 0x76 (0F1F50)');
+            const clippedNote = note.length > 32 ? note.slice(0, 29) + '...' : note;
+            cv.text(clippedNote, 1556, by + 26, 17, (reader.diffResults.length || dumpStatus) ? GREEN : t.dim, { align: 'right' });
         }
 
         /* ---------- Main 60 fps Render Loop ---------- */
