@@ -536,13 +536,15 @@ class JellyfinClient {
     coverJpegUrl(item, size) {
         const base = normalizeServerUrl(this.cfg.data.serverUrl);
         if (!base || !item || !item.Id) return '';
-        const hasPrimary = !!(item.ImageTags && item.ImageTags.Primary);
-        const imgId = hasPrimary ? item.Id : (item.AlbumId || item.SeriesId || item.Id);
-        const dim = size || 300;
+        const imgId = (item.ImageTags && item.ImageTags.Primary) ? item.Id
+            : (item.AlbumPrimaryImageTag && item.AlbumId) ? item.AlbumId
+            : (item.SeriesPrimaryImageTag && item.SeriesId) ? item.SeriesId
+            : (item.AlbumId || item.SeriesId || item.Id);
+        const dim = size || 240;
         const q = {
             maxWidth: dim,
             maxHeight: dim,
-            quality: 85,
+            quality: 80,
             format: 'Jpg',
             api_key: this.cfg.data.accessToken || undefined,
         };
@@ -552,21 +554,28 @@ class JellyfinClient {
     async fetchCoverJpeg(item) {
         if (!item || !item.Id || item._demo) return null;
         if (!this._coverCache) this._coverCache = new Map();
-        const key = (item.ImageTags && item.ImageTags.Primary) ? item.Id : (item.AlbumId || item.SeriesId || item.Id);
+        const key = (item.ImageTags && item.ImageTags.Primary) ? item.Id
+            : (item.AlbumPrimaryImageTag && item.AlbumId) ? item.AlbumId
+            : (item.SeriesPrimaryImageTag && item.SeriesId) ? item.SeriesId
+            : (item.AlbumId || item.SeriesId || item.Id);
         if (this._coverCache.has(key)) return this._coverCache.get(key);
-        const url = this.coverJpegUrl(item, 300);
+        const url = this.coverJpegUrl(item, 240);
         if (!url) return null;
         try {
-            const buf = await this._rawRequest('GET', url, { binary: true, timeout: 3500, maxBytes: 180 * 1024 }, 0);
+            const res = await this._rawRequest('GET', url, { binary: true, timeout: 3500, maxBytes: 180 * 1024 }, 0);
+            const buf = res && res.buffer;
             if (buf && buf.length >= 4 && buf[0] === 0xff && buf[1] === 0xd8) {
                 if (this._coverCache.size >= 24) {
                     const firstKey = this._coverCache.keys().next().value;
                     this._coverCache.delete(firstKey);
                 }
                 this._coverCache.set(key, buf);
+                this.log.info('jellyfin: fetched cluster cover JPEG (' + buf.length + ' bytes)');
                 return buf;
             }
-        } catch (e) {}
+        } catch (e) {
+            this.log.warn('jellyfin: cover JPEG fetch failed: ' + ((e && e.message) || e));
+        }
         return null;
     }
 

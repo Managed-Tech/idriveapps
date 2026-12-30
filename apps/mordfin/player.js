@@ -28,7 +28,6 @@ const { ticksToSec } = require('./jellyfin');
 const { StreamBridge } = require('./uplink');
 const { TsH264Demuxer } = require('./ts_demux');
 const { BmwAudioPlayer } = require('./bmw_audio');
-const { pickStreamIndices } = require('./he');
 const tinyh264 = require('./tinyh264_wasm');
 
 const MGVF_MAGIC = 0x4656474d; // "MGVF"
@@ -207,7 +206,7 @@ class WasmVideoStream {
             port: parsed.port || (isHttps ? 443 : 80),
             path: parsed.path || '/',
             method: 'GET',
-            headers: { 'User-Agent': 'Mordfin/1.4.0 (BMW MGU)' },
+            headers: { 'User-Agent': 'Mordfin/1.4.1 (BMW MGU)' },
             timeout: 20000,
         };
         if (isHttps && this.allowInsecureTls) reqOpts.rejectUnauthorized = false;
@@ -879,11 +878,11 @@ class MordfinPlayer {
         this.audioBackend = wantBmwAudio ? 'bmw' : 'none';
         this._emit();
 
-        const audioPrefLang = this.ctx.settings.get('audioLang') || 'auto';
-        const subPrefLang = this.ctx.settings.get('subLang') || 'off';
         const audioBitrate = parseInt(this.ctx.settings.get('audioBitrate'), 10) || 320000;
-        const streams = pickStreamIndices(this.item, audioPrefLang, subPrefLang);
-        // Keep background chunks <= ~12 MiB in /tmp tmpfs across all bitrates (320k -> ~5 min, 128k -> 10 min)
+        const isShortMusic = !this.isVideoItem(this.item) && this.durationSec > 0 && this.durationSec <= 600;
+        // For songs (<= 10 min), keep the entire song in ONE closed file so the BMW cluster bar matches 0:00..END 1:1!
+        // For movies/episodes, fast-start with a 30s Chunk 0 then ~12 MiB background chunks (~5 min @ 320k).
+        const firstChunkMs = isShortMusic ? 610000 : 30000;
         const nextChunkMs = Math.min(600000, Math.max(240000, Math.round((12 * 1024 * 1024 * 8000) / audioBitrate)));
 
         // 1. Start BMW native speaker audio via CommandControl (0xB020) + MediaPlayer (0xB042)
@@ -892,11 +891,11 @@ class MordfinPlayer {
                 const audioSid = this.jf.nextPlaySessionId('a');
                 this.activeSessionIds.push(audioSid);
                 const mp3Url = this.jf.audioMp3Url(this.item, startSec, audioSid, {
-                    audioStreamIndex: streams.audioStreamIndex,
                     audioBitrate: audioBitrate,
                 });
                 const meta = this._clusterMeta(this.item);
                 meta.coverPromise = this.jf && this.jf.fetchCoverJpeg ? this.jf.fetchCoverJpeg(this.item) : null;
+                meta.firstChunkMs = firstChunkMs;
                 meta.nextChunkMs = nextChunkMs;
                 this.log.info('player: starting BMW MediaPlayer audio stream @ ' + Math.round(startSec) + 's (' + Math.round(audioBitrate / 1000) + ' kbps, ' + audioSid + ')');
                 this.bmwAudio.playUrl(mp3Url, startSec, 'mp3', meta).then(() => {
@@ -914,8 +913,9 @@ class MordfinPlayer {
                 });
             };
 
-            if (!isNewPlay && this.bmwAudio.canSeekWithinFile(startSec)) {
-                // Fast hardware seek inside the currently playing closed CBR MP3 chunk (no reconnect, zero gap!)
+            // Fast in-file hardware seek for Music / Audio-Only tracks (single closed file -> exact alignment);
+            // for Video, always restart both audio & video streams together at StartTimeTicks so seek bar & lip-sync match 1:1!
+            if (!isNewPlay && this.audioOnly && this.bmwAudio.canSeekWithinFile(startSec)) {
                 this.bmwAudio.seekWithinFile(startSec).then(() => {
                     if (this.gen !== myGen) return;
                     this.state = 'playing';
@@ -940,7 +940,6 @@ class MordfinPlayer {
             this.activeSessionIds.push(videoSid);
             const tsUrl = this.jf.wasmVideoTsUrl(this.item, {
                 quality, maxBitrate, startSec, playSessionId: videoSid,
-                subtitleStreamIndex: streams.subtitleStreamIndex,
             });
             this.log.info('player: starting built-in WASM H.264 video stream (' + quality + ' @ ' + Math.round(startSec) + 's, ' + videoSid + ')');
             const wv = new WasmVideoStream(this.jf && this.jf.uplink, this.mgvf, {
@@ -997,7 +996,6 @@ class MordfinPlayer {
         this.videoBackend = this.audioOnly ? 'none' : 'ffmpeg';
         const sid = this.jf.nextPlaySessionId('ff');
         this.activeSessionIds.push(sid);
-        const streams = pickStreamIndices(this.item, this.ctx.settings.get('audioLang') || 'auto', this.ctx.settings.get('subLang') || 'off');
         const url = this.jf.streamUrl(this.item, {
             audioOnly: this.audioOnly,
             quality: quality,
@@ -1005,8 +1003,6 @@ class MordfinPlayer {
             transcode: transcode,
             startSec: startSec,
             playSessionId: sid,
-            audioStreamIndex: streams.audioStreamIndex,
-            subtitleStreamIndex: streams.subtitleStreamIndex,
         });
         if (!url) {
             this.state = 'error';

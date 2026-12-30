@@ -24,7 +24,6 @@ const { SetupServer } = require('./setup_server');
 const { MordfinPlayer, VIDEO_SLOT_ID } = require('./player');
 const { DemoProvider } = require('./demo');
 const { keyboardSheet } = require('./keyboard');
-const { tr } = require('./he');
 
 const PAGES = ['Home', 'Library', 'Search', 'Player', 'Connect'];
 
@@ -151,11 +150,13 @@ mgu.run({
             searchLoading: false,
             searchScroll: 0,
 
-            // Player OSD & fullscreen state
+            // Player OSD, seek-bar scrubbing & fullscreen state
             osdVisible: true,
             osdAt: Date.now(),
             showQueue: false,
             fullscreen: false,
+            seekBarRect: null,
+            scrubFrac: null,
 
             // Connect / Auth state
             manualUrl: cfg.data.serverUrl || '',
@@ -169,8 +170,6 @@ mgu.run({
             qrMatrix: null,
             qrUrl: '',
         };
-
-        const L = (s) => tr(settings.get('uiLanguage') || 'en', s);
 
         function isDemoMode() {
             const pref = settings.get('demo') || 'auto';
@@ -527,6 +526,31 @@ mgu.run({
             }
         });
 
+        // Pixel-exact touch tapping & dragging directly on the Player seek bar
+        if (ctx.onTouch) {
+            ctx.onTouch((phase, x, y) => {
+                const r = state.seekBarRect;
+                if (phase === 1) {
+                    if (page !== 3 || !r || !player.item || !(player.durationSec > 0)) return false;
+                    if (x < r.x - 10 || x > r.x + r.w + 10 || y < r.y || y > r.y + r.h) return false;
+                    state.scrubFrac = G.clamp((x - r.x) / Math.max(1, r.w), 0, 1);
+                    state.osdAt = Date.now();
+                    kick();
+                    return true;
+                }
+                if (state.scrubFrac === null) return false;
+                if (r) state.scrubFrac = G.clamp((x - r.x) / Math.max(1, r.w), 0, 1);
+                state.osdAt = Date.now();
+                if (phase === 3) {
+                    const targetSec = Math.round(state.scrubFrac * player.durationSec);
+                    state.scrubFrac = null;
+                    player.seekTo(targetSec);
+                }
+                kick();
+                return true;
+            });
+        }
+
         settings.onChange((k) => {
             if (k === 'demo') { art.clear(); loadHome(); }
             if (k === 'setupServer') syncSetupServer();
@@ -582,9 +606,9 @@ mgu.run({
             cv.text(fmtTime(p.positionSec) + ' / ' + fmtTime(p.durationSec), 1150, y + 33, 20, t.dim, { align: 'right', font: 'num' });
 
             if (cv.own) {
-                G.button(cv, t, 1172, y + 8, 128, 36, L(p.state === 'playing' ? 'Pause' : 'Play'), () => player.togglePause(), { key: 'miniPlay', primary: p.state === 'playing', color: JF_CYAN });
-                G.button(cv, t, 1310, y + 8, 124, 36, L('Open'), () => { page = 3; state.osdVisible = true; state.osdAt = Date.now(); kick(); }, { key: 'miniOpen' });
-                G.button(cv, t, 1444, y + 8, 118, 36, L('Stop'), () => player.stop(), { key: 'miniStop', color: RED });
+                G.button(cv, t, 1172, y + 8, 128, 36, p.state === 'playing' ? 'Pause' : 'Play', () => player.togglePause(), { key: 'miniPlay', primary: p.state === 'playing', color: JF_CYAN });
+                G.button(cv, t, 1310, y + 8, 124, 36, 'Open', () => { page = 3; state.osdVisible = true; state.osdAt = Date.now(); kick(); }, { key: 'miniOpen' });
+                G.button(cv, t, 1444, y + 8, 118, 36, 'Stop', () => player.stop(), { key: 'miniStop', color: RED });
             }
             cv.target(24, y, 1130, h, () => { page = 3; state.osdVisible = true; state.osdAt = Date.now(); kick(); }, 'miniBarTap', 10);
         }
@@ -596,13 +620,13 @@ mgu.run({
             const mainH = 468 + ex - bottomPad;
 
             // Left column: Continue Watching & Next Up (w = 1028)
-            G.panel(cv, t, 24, 44, 1028, mainH, L('Continue Watching & Next Up'));
+            G.panel(cv, t, 24, 44, 1028, mainH, 'Continue Watching & Next Up');
             if (state.loading) {
-                cv.text(L('Loading Jellyfin library...'), 538, 250, 26, JF_CYAN, { align: 'center', font: 'bold' });
+                cv.text('Loading Jellyfin library...', 538, 250, 26, JF_CYAN, { align: 'center', font: 'bold' });
             } else if (state.error && !state.resume.length && !state.latest.length) {
                 cv.text(clipText(cv, state.error, 22, 940), 538, 230, 22, AMBER, { align: 'center' });
                 if (cv.own) {
-                    G.button(cv, t, 418, 270, 240, 46, L('Open Connect'), () => { page = 4; kick(); }, { key: 'homeConnect', primary: true, color: JF_CYAN });
+                    G.button(cv, t, 418, 270, 240, 46, 'Open Connect', () => { page = 4; kick(); }, { key: 'homeConnect', primary: true, color: JF_CYAN });
                 }
             } else {
                 const upItems = state.resume.concat(state.nextUp.filter((n) => !state.resume.some((r) => r.Id === n.Id))).slice(0, 4);
@@ -627,10 +651,10 @@ mgu.run({
                         cv.text(Math.round(pf * 100) + '% watched', tx + 494, hy + 135, 16, t.dim);
                     }
                     if (cv.own) {
-                        G.button(cv, t, hx + hw - 208, hy + 26, 188, 46, L(pf > 0 ? 'Resume' : 'Play Now'), () => {
+                        G.button(cv, t, hx + hw - 208, hy + 26, 188, 46, pf > 0 ? 'Resume' : 'Play Now', () => {
                             startPlayItem(hero, { queue: upItems, index: 0, resume: pf > 0 });
                         }, { key: 'heroPlay', primary: true, color: JF_CYAN });
-                        G.button(cv, t, hx + hw - 208, hy + 84, 188, 42, L('Details'), () => {
+                        G.button(cv, t, hx + hw - 208, hy + 84, 188, 42, 'Details', () => {
                             openItemDetail(hero, upItems);
                         }, { key: 'heroDetails' });
                     }
@@ -660,9 +684,9 @@ mgu.run({
             }
 
             // Right column: Libraries & Quick Status (x = 1072, w = 504)
-            G.panel(cv, t, 1072, 44, 504, mainH, L('Libraries'));
+            G.panel(cv, t, 1072, 44, 504, mainH, 'Libraries');
             if (cv.own) {
-                G.button(cv, t, 1456, 56, 102, 32, L('Refresh'), () => loadHome(), { key: 'homeRefresh', busy: state.loading });
+                G.button(cv, t, 1456, 56, 102, 32, 'Refresh', () => loadHome(), { key: 'homeRefresh', busy: state.loading });
             }
             const views = state.views.slice(0, 5);
             if (!views.length) {
@@ -819,28 +843,25 @@ mgu.run({
             cv.strokeRoundRect(sx, sy, sw, sh, 10, 1.5, withAlpha(JF_CYAN, 0.7));
             cv.text(state.searchQuery || 'Tap here to search movies, shows, episodes, music...', sx + 20, sy + 34, 23, state.searchQuery ? t.text : t.dim);
             if (cv.own) {
-                const kbLang = settings.get('uiLanguage') === 'he' ? 'he' : 'en';
                 cv.target(sx, sy, sw, sh, () => {
                     ctx.sheet(keyboardSheet({
-                        title: L('Search'),
+                        title: 'Search Jellyfin',
                         initial: state.searchQuery,
-                        initialLang: kbLang,
                         placeholder: 'Title, artist, genre...',
-                        doneLabel: L('Search'),
+                        doneLabel: 'Search',
                         onDone: (val) => runSearch(val),
                     }));
                 }, 'searchInput', 10);
-                G.button(cv, t, sx + sw + 14, sy, 134, sh, L('Keyboard'), () => {
+                G.button(cv, t, sx + sw + 14, sy, 134, sh, 'Keyboard', () => {
                     ctx.sheet(keyboardSheet({
-                        title: L('Search'),
+                        title: 'Search Jellyfin',
                         initial: state.searchQuery,
-                        initialLang: kbLang,
                         placeholder: 'Title, artist, genre...',
-                        doneLabel: L('Search'),
+                        doneLabel: 'Search',
                         onDone: (val) => runSearch(val),
                     }));
                 }, { key: 'searchKb', primary: true, color: JF_CYAN });
-                G.button(cv, t, sx + sw + 158, sy, 114, sh, L('Clear'), () => {
+                G.button(cv, t, sx + sw + 158, sy, 114, sh, 'Clear', () => {
                     state.searchQuery = '';
                     state.searchResults = [];
                     kick();
@@ -850,9 +871,9 @@ mgu.run({
             const resY = 164;
             const resH = panelH - 132;
             if (state.searchLoading) {
-                cv.text(L('Searching...'), 800, resY + 120, 26, JF_CYAN, { align: 'center', font: 'bold' });
+                cv.text('Searching...', 800, resY + 120, 26, JF_CYAN, { align: 'center', font: 'bold' });
             } else if (!state.searchQuery) {
-                cv.text(L('Recent Searches'), 44, resY + 28, 21, t.dim, { font: 'bold' });
+                cv.text('Recent Searches', 44, resY + 28, 21, t.dim, { font: 'bold' });
                 const rec = cfg.data.recentSearches.length ? cfg.data.recentSearches : ['Autobahn', 'Bavarian', 'Synth', 'Munich'];
                 let rx = 44, ry = resY + 46;
                 rec.forEach((term, i) => {
@@ -1029,12 +1050,12 @@ mgu.run({
                     const rightEdge = isFs && cv.own ? (vx + vw - padX - 308) : (vx + vw - padX - 18);
                     cv.text(metaRight, rightEdge, topY + 32, 18, p.errorMsg ? AMBER : JF_CYAN, { align: 'right', font: 'num' });
                     if (isFs && cv.own) {
-                        G.button(cv, t, vx + vw - padX - 294, topY + 8, 144, 36, L(hideLeft ? 'Left Bar: Off' : 'Left Bar: On'), () => {
+                        G.button(cv, t, vx + vw - padX - 294, topY + 8, 144, 36, hideLeft ? 'Left Bar: Off' : 'Left Bar: On', () => {
                             settings.set('hideLeftBar', !hideLeft, 'user');
                             state.osdAt = Date.now();
                             kick();
                         }, { key: 'fsLeftBar', color: hideLeft ? GREEN : null });
-                        G.button(cv, t, vx + vw - padX - 140, topY + 8, 130, 36, L('Exit Full'), () => {
+                        G.button(cv, t, vx + vw - padX - 140, topY + 8, 130, 36, 'Exit Full', () => {
                             state.fullscreen = false;
                             state.osdVisible = true;
                             state.osdAt = Date.now();
@@ -1121,19 +1142,23 @@ mgu.run({
         }
 
         function drawTransportControls(cv, t, p, x, y, w) {
-            // Interactive Seek Bar
+            // Interactive Seek Bar (pixel-exact touch tap/drag via ctx.onTouch + rotary fallback targets)
             const barX = x + 90, barW = w - 180, barY = y + 12;
-            const frac = p.durationSec > 0 ? G.clamp(p.positionSec / p.durationSec, 0, 1) : 0;
-            cv.text(fmtTime(p.positionSec), x, y + 22, 20, t.text, { font: 'num' });
+            const liveFrac = p.durationSec > 0 ? G.clamp(p.positionSec / p.durationSec, 0, 1) : 0;
+            const frac = state.scrubFrac !== null ? state.scrubFrac : liveFrac;
+            const shownSec = state.scrubFrac !== null ? Math.round(state.scrubFrac * p.durationSec) : p.positionSec;
+            state.seekBarRect = p.durationSec > 0 ? { x: barX, y: barY - 18, w: barW, h: 46 } : null;
+
+            cv.text(fmtTime(shownSec), x, y + 22, 20, state.scrubFrac !== null ? JF_CYAN : t.text, { font: 'num' });
             cv.text(fmtTime(p.durationSec), x + w, y + 22, 20, t.dim, { align: 'right', font: 'num' });
             cv.roundRect(barX, barY, barW, 10, 5, withAlpha('#ffffff', 0.2));
             cv.roundRect(barX, barY, Math.max(8, barW * frac), 10, 5, JF_CYAN);
-            cv.circle(barX + barW * frac, barY + 5, 9, '#ffffff');
-            // 10 seek segments (0%..90%) for accurate touch / rotary seeking
+            cv.circle(barX + barW * frac, barY + 5, state.scrubFrac !== null ? 12 : 9, '#ffffff');
+            // Rotary fallback targets (touch gestures are handled pixel-accurately by ctx.onTouch above)
             if (cv.own && p.durationSec > 0) {
-                const segs = 10, sw = barW / segs;
+                const segs = 5, sw = barW / segs;
                 for (let s = 0; s < segs; s++) {
-                    const targetSec = s === 0 ? 0 : Math.round((s / segs) * p.durationSec);
+                    const targetSec = Math.round(((s + 0.5) / segs) * p.durationSec);
                     cv.target(barX + s * sw, barY - 12, sw, 34, () => {
                         state.osdAt = Date.now();
                         player.seekTo(targetSec);
@@ -1147,15 +1172,15 @@ mgu.run({
             const inVideoStage = isVid && !p.audioOnly && !state.showQueue;
             if (cv.own) {
                 const btns = [
-                    { k: 'trPrev', lbl: L('Prev'), w: 84, run: () => { state.osdAt = Date.now(); player.prev(); } },
+                    { k: 'trPrev', lbl: 'Prev', w: 84, run: () => { state.osdAt = Date.now(); player.prev(); } },
                     { k: 'trRw', lbl: '-15s', w: 84, run: () => { state.osdAt = Date.now(); player.seekBy(-15); } },
-                    { k: 'trPlay', lbl: L(p.state === 'playing' ? 'Pause' : 'Play'), w: 128, primary: true, color: JF_CYAN, run: () => { state.osdAt = Date.now(); player.togglePause(); } },
+                    { k: 'trPlay', lbl: p.state === 'playing' ? 'Pause' : 'Play', w: 128, primary: true, color: JF_CYAN, run: () => { state.osdAt = Date.now(); player.togglePause(); } },
                     { k: 'trFw', lbl: '+30s', w: 84, run: () => { state.osdAt = Date.now(); player.seekBy(30); } },
-                    { k: 'trNext', lbl: L('Next'), w: 84, run: () => { state.osdAt = Date.now(); player.next(); } },
+                    { k: 'trNext', lbl: 'Next', w: 84, run: () => { state.osdAt = Date.now(); player.next(); } },
                 ];
                 if (inVideoStage) {
                     const sm = videoScaleMode();
-                    const scaleLbl = L(sm === 'fill' ? 'Crop: Fill' : sm === 'zoom' ? 'Crop: Zoom' : 'Crop: Fit');
+                    const scaleLbl = sm === 'fill' ? 'Crop: Fill' : sm === 'zoom' ? 'Crop: Zoom' : 'Crop: Fit';
                     btns.push({
                         k: 'trScale',
                         lbl: scaleLbl,
@@ -1165,7 +1190,7 @@ mgu.run({
                     });
                     btns.push({
                         k: 'trFull',
-                        lbl: L(state.fullscreen ? 'Exit Full' : 'Full Screen'),
+                        lbl: state.fullscreen ? 'Exit Full' : 'Full Screen',
                         w: 136,
                         color: state.fullscreen ? AMBER : JF_CYAN,
                         run: () => {
@@ -1179,7 +1204,7 @@ mgu.run({
                 if (isVid) {
                     btns.push({
                         k: 'trAudio',
-                        lbl: L(p.audioOnly ? (p.drivingLocked ? 'Driving' : 'Show Video') : 'Audio Only'),
+                        lbl: p.audioOnly ? (p.drivingLocked ? 'Driving' : 'Show Video') : 'Audio Only',
                         w: 128,
                         color: p.audioOnly ? AMBER : JF_PURPLE,
                         busy: p.drivingLocked,
@@ -1187,12 +1212,12 @@ mgu.run({
                     });
                     btns.push({
                         k: 'trQueue',
-                        lbl: L(state.showQueue ? 'Video' : 'Queue'),
+                        lbl: state.showQueue ? 'Video' : 'Queue',
                         w: 94,
                         run: () => { state.showQueue = !state.showQueue; if (state.showQueue) state.fullscreen = false; kick(); },
                     });
                 }
-                btns.push({ k: 'trStop', lbl: L('Stop'), w: 84, color: RED, run: () => { state.fullscreen = false; player.stop(); } });
+                btns.push({ k: 'trStop', lbl: 'Stop', w: 84, color: RED, run: () => { state.fullscreen = false; player.stop(); } });
 
                 const totalW = btns.reduce((a, b) => a + b.w, 0) + (btns.length - 1) * 10;
                 let bx = x + Math.max(0, (w - totalW) / 2);
@@ -1352,19 +1377,20 @@ mgu.run({
             const cv = ctx.canvas(1600, 520).clear(isCinemaFs ? '#000000' : t.bg);
             ex = G.pageBottom(cv) - G.BOTTOM;
 
+            state.seekBarRect = null;
             const badges = [];
-            if (isDemoMode()) badges.push({ text: L('DEMO'), color: AMBER });
-            else if (cfg.isAuthenticated()) badges.push({ text: L('LIVE'), color: GREEN });
-            else badges.push({ text: L('OFFLINE'), color: RED });
+            if (isDemoMode()) badges.push({ text: 'DEMO', color: AMBER });
+            else if (cfg.isAuthenticated()) badges.push({ text: 'LIVE', color: GREEN });
+            else badges.push({ text: 'OFFLINE', color: RED });
 
-            if (player.drivingLocked) badges.push({ text: L('AUDIO ONLY'), color: AMBER });
-            else if (player.state === 'playing') badges.push({ text: L('PLAYING'), color: JF_CYAN });
+            if (player.drivingLocked) badges.push({ text: 'AUDIO ONLY', color: AMBER });
+            else if (player.state === 'playing') badges.push({ text: 'PLAYING', color: JF_CYAN });
 
             if (isCinemaFs) {
                 cv.fullscreen = true;
                 cv.hideLeftBar = settings.get('hideLeftBar') !== false;
             } else {
-                G.frame(cv, t, PAGES.map(L), page, badges);
+                G.frame(cv, t, PAGES, page, badges);
             }
 
             if (page === 0) drawHome(cv, t);

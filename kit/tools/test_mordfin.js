@@ -31,7 +31,6 @@ const { SetupServer } = require(path.join(ROOT, 'apps', 'mordfin', 'setup_server
 const { MgvfWriter, MordfinPlayer, MGVF_MAGIC, MGVF_HEADER_BYTES } = require(path.join(ROOT, 'apps', 'mordfin', 'player'));
 const { TsH264Demuxer, splitAnnexBNals } = require(path.join(ROOT, 'apps', 'mordfin', 'ts_demux'));
 const { BmwAudioPlayer, Mp3FrameChunker, buildId3v23Tag, SOURCE_ID, SINK_ID } = require(path.join(ROOT, 'apps', 'mordfin', 'bmw_audio'));
-const { pickStreamIndices, tr } = require(path.join(ROOT, 'apps', 'mordfin', 'he'));
 const tinyh264 = require(path.join(ROOT, 'apps', 'mordfin', 'tinyh264_wasm'));
 const { DemoProvider } = require(path.join(ROOT, 'apps', 'mordfin', 'demo'));
 
@@ -601,47 +600,49 @@ function httpJson(port, method, urlPath, bodyObj) {
         const fakeCtx = { log: { info() {}, warn() {}, error() {} }, settings: { get: (k) => settingsMap[k] }, signals: mockSignals, video() {} };
         const player = new MordfinPlayer(fakeCtx, cfg, jf);
 
+        // Verify play -> seekTo(300) -> seekBy(30) on Video restarts both audio & video cleanly at StartTimeTicks,
+        // and on Audio-Only / Music uses fast hardware setTime() inside the single closed song file!
         player.play(item, { startSec: 0 });
         await new Promise((r) => setTimeout(r, 80));
-        // Simulate MP3 still downloading (small totalMs so seekTo(300) must do a full clean restart)
         if (subs.currentItemTime) subs.currentItemTime({ elapsed: 5000, total: 10000 });
 
-        // Seek to 300s -> triggers full clean STOP + disconnect + fresh connect + playFile
+        // Video seek to 300s -> triggers full clean STOP + disconnect + fresh connect + playFile
         player.seekTo(300);
         await new Promise((r) => setTimeout(r, 320));
 
-        // Now simulate a 960s closed chunk active -> seekBy(+30) uses fast hardware setTime!
-        if (player.bmwAudio.activeChunk) player.bmwAudio.activeChunk.durMs = 960000;
-        if (subs.currentItemTime) subs.currentItemTime({ elapsed: 2000, total: 960000 });
+        // Now switch to a Music track -> single closed file -> seekBy(+30) uses fast hardware setTime!
+        const song = { Id: 'song1', Name: 'Song 1', Type: 'Audio', RunTimeTicks: 240 * 10000000 };
+        player.play(song, { startSec: 0 });
+        await new Promise((r) => setTimeout(r, 320));
+        if (player.bmwAudio.activeChunk) player.bmwAudio.activeChunk.durMs = 240000;
+        if (subs.currentItemTime) subs.currentItemTime({ elapsed: 2000, total: 240000 });
         const connectsBeforeFast = connectCount;
         player.seekBy(30);
         await new Promise((r) => setTimeout(r, 120));
 
-        const audioReqs = reqs.filter((r) => r.pathname.indexOf('/Audio/ep1/stream.mp3') === 0);
+        const audioReqs = reqs.filter((r) => r.pathname.indexOf('/Audio/') === 0);
         const videoReqs = reqs.filter((r) => r.pathname.indexOf('/Videos/ep1/stream.ts') === 0);
-        assert(audioReqs.length >= 2, 'expected >=2 audio stream requests (play + full seek), got ' + audioReqs.length);
-        assert(videoReqs.length >= 3, 'expected >=3 video stream requests (play + 2 seeks), got ' + videoReqs.length);
+        assert(audioReqs.length >= 3, 'expected >=3 audio stream requests (video play + video seek + song play), got ' + audioReqs.length);
+        assert(videoReqs.length >= 2, 'expected >=2 video stream requests (play + seek), got ' + videoReqs.length);
 
         // Every request must have a distinct PlaySessionId
         const allSids = audioReqs.concat(videoReqs).map((r) => r.query.PlaySessionId);
         assert.strictEqual(new Set(allSids).size, allSids.length, 'all audio/video PlaySessionIds must be unique across seeks');
 
-        // Verify StartTimeTicks on the seeks (300s and ~332s)
+        // Verify StartTimeTicks on the video seek (300s)
         assert.strictEqual(audioReqs[1].query.StartTimeTicks, String(300 * 10000000));
         assert.strictEqual(videoReqs[1].query.StartTimeTicks, String(300 * 10000000));
-        const seek2Ticks = Number(videoReqs[2].query.StartTimeTicks);
-        assert(seek2Ticks >= 330 * 10000000 && seek2Ticks <= 334 * 10000000, 'seekBy(+30) video ticks expected ~332s, got ' + seek2Ticks);
 
         // Verify previous encodings were cleaned up on Jellyfin
         assert(deletedSessions.length >= 3, 'expected ActiveEncodings cleanup for prior sessions, got ' + deletedSessions.length);
 
-        // Verify full seek re-connected CommandControl cleanly (connectCount >= 2, disconnectCount >= 1)
+        // Verify full seek re-connected CommandControl cleanly
         assert(connectCount >= 2, 'full seek must establish fresh CommandControl connection, got ' + connectCount);
         assert(disconnectCount >= 1, 'full seek must disconnect prior CommandControl connection, got ' + disconnectCount);
 
-        // Verify fast in-file seek used hardware setTime() without reconnecting CommandControl
-        assert.strictEqual(connectCount, connectsBeforeFast, 'fast in-file seek must not reconnect CommandControl');
-        assert(setTimeCalls.length === 1 && setTimeCalls[0] >= 30000 && setTimeCalls[0] <= 34000, 'fast in-file seek must call setTime(~32000ms), got ' + JSON.stringify(setTimeCalls));
+        // Verify fast in-file seek on Music used hardware setTime() without reconnecting CommandControl
+        assert.strictEqual(connectCount, connectsBeforeFast, 'fast in-file music seek must not reconnect CommandControl');
+        assert(setTimeCalls.length === 1 && setTimeCalls[0] >= 30000 && setTimeCalls[0] <= 34000, 'fast in-file music seek must call setTime(~32000ms), got ' + JSON.stringify(setTimeCalls));
 
         // Also test explicit stop() immediately followed by playUrl() race guard
         const aud = player.bmwAudio;
@@ -761,7 +762,7 @@ function httpJson(port, method, urlPath, bodyObj) {
         mp3Srv.close();
     });
 
-    await test('hebrew: baked Heebo font atlas, BiDi RTL visual reordering, UI translations, stream selection', () => {
+    await test('hebrew: baked Heebo font atlas, BiDi RTL visual reordering, and fetchCoverJpeg binary unwrap', async () => {
         // 1. Font atlas auto-selects 'hebrew' for Hebrew strings and contains all Hebrew letters
         const f = fonts.get('label', 24, 'פאודה');
         assert(f && f.family === 'hebrew', 'must select hebrew font atlas');
@@ -784,25 +785,20 @@ function httpJson(port, method, urlPath, bodyObj) {
         for (let i = 0; i < cv.d.length; i += 4) if (cv.d[i] > 20) lit++;
         assert(lit > 50, 'Hebrew glyphs rasterized into Canvas pixels');
 
-        // 4. Hebrew UI dictionary & Jellyfin audio/subtitle track selector
-        assert.strictEqual(tr('he', 'Full Screen'), 'מסך מלא');
-        assert.strictEqual(tr('en', 'Full Screen'), 'Full Screen');
-        const sampleItem = {
-            Id: 'm9',
-            MediaSources: [{
-                Id: 'ms9',
-                MediaStreams: [
-                    { Type: 'Video', Index: 0 },
-                    { Type: 'Audio', Index: 1, Language: 'eng' },
-                    { Type: 'Audio', Index: 2, Language: 'heb' },
-                    { Type: 'Subtitle', Index: 3, Language: 'eng', IsTextSubtitleStream: true },
-                    { Type: 'Subtitle', Index: 4, Language: 'heb', IsTextSubtitleStream: true },
-                ],
-            }],
-        };
-        const picked = pickStreamIndices(sampleItem, 'heb', 'heb');
-        assert.strictEqual(picked.audioStreamIndex, 2);
-        assert.strictEqual(picked.subtitleStreamIndex, 4);
+        // 4. Verify jf.fetchCoverJpeg properly unwraps { status, headers, buffer } and returns valid JPEG buffer
+        const jpgBytes = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46, 0xff, 0xd9]);
+        const imgSrv = http.createServer((req, res) => {
+            res.writeHead(200, { 'Content-Type': 'image/jpeg' });
+            res.end(jpgBytes);
+        });
+        await new Promise((r) => imgSrv.listen(0, '127.0.0.1', r));
+        const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'mordfin-cov-'));
+        const cfg = new MordfinConfig(tmp);
+        cfg.setSession('http://127.0.0.1:' + imgSrv.address().port, { AccessToken: 'T', User: { Id: 'U', Name: 'm' } }, { ServerName: 'JF' });
+        const jf = new JellyfinClient(cfg);
+        const got = await jf.fetchCoverJpeg({ Id: 't1', AlbumId: 'alb1', AlbumPrimaryImageTag: 'tag1' });
+        assert(Buffer.isBuffer(got) && got.length === jpgBytes.length && got[0] === 0xff && got[1] === 0xd8, 'fetchCoverJpeg must return JPEG Buffer');
+        imgSrv.close();
     });
 
     await test('player: track end does NOT crash with stack overflow (1-item & multi-item queue) + 320 kbps default', () => {

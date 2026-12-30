@@ -805,7 +805,7 @@ class BmwAudioPlayer {
         this.activeChunk = null;
         this.currentFile = '';
 
-        // Prepare live ID3v2.3 cluster metadata (updated automatically if async cover art arrives before Chunk 0 writes)
+        // Prepare live ID3v2.3 cluster metadata; wait briefly for cover JPEG if needed so Chunk 0 always includes APIC
         const meta = {
             title: metaOpts.title || '',
             artist: metaOpts.artist || '',
@@ -814,18 +814,26 @@ class BmwAudioPlayer {
             coverJpeg: metaOpts.coverJpeg || null,
         };
         let cachedId3 = buildId3v23Tag(meta);
+        let coverWait = Promise.resolve();
         if (!meta.coverJpeg && metaOpts.coverPromise && typeof metaOpts.coverPromise.then === 'function') {
-            metaOpts.coverPromise.then((jpg) => {
-                if (this.gen === myGen && jpg && jpg.length >= 4) {
-                    meta.coverJpeg = jpg;
-                    cachedId3 = buildId3v23Tag(meta);
-                }
-            }).catch(() => {});
+            coverWait = Promise.race([
+                metaOpts.coverPromise.then((jpg) => {
+                    if (this.gen === myGen && jpg && jpg.length >= 4) {
+                        meta.coverJpeg = jpg;
+                        cachedId3 = buildId3v23Tag(meta);
+                    }
+                }).catch(() => {}),
+                sleep(1500),
+            ]);
         }
 
         const ok = await this.init();
         if (this.gen !== myGen) return;
         if (!ok) throw new Error(this.initError || 'BMW MediaPlayer unavailable');
+
+        // Give cover JPEG up to 1.5s to arrive (usually <200ms or cached) before Chunk 0 writes to disk
+        await coverWait;
+        if (this.gen !== myGen) return;
 
         const prefix = 'mordfin_' + process.pid + '_g' + myGen;
 
@@ -902,7 +910,7 @@ class BmwAudioPlayer {
                     port: parsed.port || (isHttps ? 443 : 80),
                     path: parsed.path || '/',
                     method: 'GET',
-                    headers: { 'User-Agent': 'Mordfin/1.4.0 (BMW MGU)' },
+                    headers: { 'User-Agent': 'Mordfin/1.4.1 (BMW MGU)' },
                     timeout: 30000,
                 };
                 if (isHttps && this.allowInsecureTls) reqOpts.rejectUnauthorized = false;
