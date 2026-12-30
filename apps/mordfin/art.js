@@ -137,28 +137,34 @@ class ArtCache {
     }
 
     /**
-     * Get a GPU picture ID for a Jellyfin item's image, or null if not yet loaded.
+     * Get GPU picture info `{ id, w, h }` for a Jellyfin item's image, or null if not yet loaded.
      * Triggers an async fetch on cache miss without blocking the 60 fps render loop.
      */
-    get(item, imageType, maxW, maxH) {
-        if (!item || !item.Id || item._demo) return null;
+    getInfo(item, imageType, maxW, maxH) {
+        if (!item || !item.Id) return null;
         const imgItemId = (item.ImageTags && item.ImageTags[imageType || 'Primary']) ? item.Id
             : (item.AlbumPrimaryImageTag && item.AlbumId) ? item.AlbumId
             : (item.SeriesPrimaryImageTag && item.SeriesId) ? item.SeriesId
             : item.Id;
         const type = imageType || 'Primary';
-        const mw = maxW || 180, mh = maxH || 260;
+        const mw = maxW || 360, mh = maxH || 360;
         const key = imgItemId + ':' + type + ':' + mw + 'x' + mh;
         const e = this.entries.get(key);
         if (e) {
             e.used = ++this.seq;
-            return e.state === 'ready' ? e.id : null;
+            return e.state === 'ready' ? { id: e.id, w: e.w || mw, h: e.h || mh } : null;
         }
-        const entry = { key, itemId: imgItemId, type, mw, mh, id: 0, state: 'loading', used: ++this.seq };
+        const entry = { key, itemId: imgItemId, type, mw, mh, id: 0, w: 0, h: 0, state: 'loading', used: ++this.seq };
         this.entries.set(key, entry);
         this.queue.push(entry);
         this._pump();
         return null;
+    }
+
+    /** Convenience wrapper returning just the GPU picture ID (or null). */
+    get(item, imageType, maxW, maxH) {
+        const info = this.getInfo(item, imageType, maxW, maxH);
+        return info ? info.id : null;
     }
 
     _evict() {

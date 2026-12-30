@@ -32,7 +32,6 @@ const { MgvfWriter, MordfinPlayer, MGVF_MAGIC, MGVF_HEADER_BYTES } = require(pat
 const { TsH264Demuxer, splitAnnexBNals } = require(path.join(ROOT, 'apps', 'mordfin', 'ts_demux'));
 const { BmwAudioPlayer, Mp3FrameChunker, buildId3v23Tag, SOURCE_ID, SINK_ID } = require(path.join(ROOT, 'apps', 'mordfin', 'bmw_audio'));
 const tinyh264 = require(path.join(ROOT, 'apps', 'mordfin', 'tinyh264_wasm'));
-const { DemoProvider } = require(path.join(ROOT, 'apps', 'mordfin', 'demo'));
 
 let passed = 0;
 async function test(name, fn) {
@@ -204,25 +203,23 @@ function httpJson(port, method, urlPath, bodyObj) {
         const fakeCtx = { log: { info() {}, warn() {}, error() {} }, settings: { get: (k) => settingsMap[k] }, video() {} };
         const player = new MordfinPlayer(fakeCtx, cfg, jf);
 
-        return DemoProvider.getItems({ parentId: 'demo-movies' }).then((res) => {
-            const movie = res.items[0];
-            player.play(movie, { queue: res.items, index: 0, startSec: 120 });
-            assert.strictEqual(player.state, 'playing');
-            assert.strictEqual(player.audioOnly, false);
-            assert.strictEqual(player.drivingLocked, false);
+        const movie = { Id: 'mov1', Name: 'Test Movie', Type: 'Movie', RunTimeTicks: 3600 * 10000000, _demo: true };
+        player.play(movie, { queue: [movie], index: 0, startSec: 120 });
+        assert.strictEqual(player.state, 'playing');
+        assert.strictEqual(player.audioOnly, false);
+        assert.strictEqual(player.drivingLocked, false);
 
-            // Car starts moving -> automatic Audio-Only Driving Mode!
-            player.setDrivingState(true, true);
-            assert.strictEqual(player.drivingLocked, true);
-            assert.strictEqual(player.audioOnly, true);
-            assert.strictEqual(player.state, 'playing');
-            assert(player.positionSec >= 120);
+        // Car starts moving -> automatic Audio-Only Driving Mode!
+        player.setDrivingState(true, true);
+        assert.strictEqual(player.drivingLocked, true);
+        assert.strictEqual(player.audioOnly, true);
+        assert.strictEqual(player.state, 'playing');
+        assert(player.positionSec >= 120);
 
-            // Car parks again -> unlocks video toggle
-            player.setDrivingState(false, true);
-            assert.strictEqual(player.drivingLocked, false);
-            player.stop();
-        });
+        // Car parks again -> unlocks video toggle
+        player.setDrivingState(false, true);
+        assert.strictEqual(player.drivingLocked, false);
+        player.stop();
     });
 
     await test('jellyfin + setup_server: live REST API, Quick Connect, stream URLs, phone setup portal', async () => {
@@ -830,11 +827,14 @@ function httpJson(port, method, urlPath, bodyObj) {
         assert.strictEqual(player.item.Id, 'd2', 'must advance cleanly to next track in queue');
         assert.strictEqual(player.state, 'playing');
 
-        // Last item in queue: finishing track 2 pauses cleanly at 0 without stack overflow
+        // Last item in queue: finishing track 2 transitions cleanly to idle and triggers onQueueEnded (auto-return!)
+        let queueEndedCount = 0;
+        player.onQueueEnded = () => { queueEndedCount++; };
         player.playStartedAt = Date.now() - 20000;
         player._updateClock();
-        assert.strictEqual(player.state, 'paused', 'must pause cleanly at end of last track');
+        assert.strictEqual(player.state, 'idle', 'must transition cleanly to idle at end of last track');
         assert.strictEqual(player.positionSec, 0);
+        assert.strictEqual(queueEndedCount, 1, 'must invoke onQueueEnded to auto-return to media list');
         player.stop();
     });
 

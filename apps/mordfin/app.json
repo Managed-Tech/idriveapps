@@ -2,7 +2,7 @@
   "id": "mordfin",
   "title": "Mordfin",
   "description": "Jellyfin media client for BMW MGU (iDrive 7 & 8): Movies, TV Shows & Music with hardware-composited video, phone QR & Quick Connect setup, and parked-only driving mode",
-  "version": "1.4.1",
+  "version": "1.5.0",
   "vendor": "custom",
   "loggingId": "OAMF",
   "iconGlyph": "MF",
@@ -134,17 +134,6 @@
       "label": "Phone web setup server (port 8097)",
       "type": "bool",
       "default": true
-    },
-    {
-      "key": "demo",
-      "label": "Demo library",
-      "type": "choice",
-      "default": "auto",
-      "options": [
-        ["auto", "Auto (when not signed in)"],
-        ["on", "Always demo"],
-        ["off", "Live Jellyfin only"]
-      ]
     },
     {
       "key": "theme",

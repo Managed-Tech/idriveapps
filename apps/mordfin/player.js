@@ -206,7 +206,7 @@ class WasmVideoStream {
             port: parsed.port || (isHttps ? 443 : 80),
             path: parsed.path || '/',
             method: 'GET',
-            headers: { 'User-Agent': 'Mordfin/1.4.1 (BMW MGU)' },
+            headers: { 'User-Agent': 'Mordfin/1.5.0 (BMW MGU)' },
             timeout: 20000,
         };
         if (isHttps && this.allowInsecureTls) reqOpts.rejectUnauthorized = false;
@@ -448,6 +448,7 @@ class MordfinPlayer {
         this.reportTimer = null;
         this.gen = 0;
         this._ending = false;
+        this.onQueueEnded = null;
         this.listeners = [];
 
         this.log.info('player: toolchain ' + JSON.stringify({
@@ -755,14 +756,14 @@ class MordfinPlayer {
         this._ending = true;
         try {
             // Transition state & stop timers BEFORE saving/reporting so _updateClock() can never recurse!
-            this.state = 'paused';
+            this.state = 'idle';
             this._stopTimers();
             this._saveAndReportStop(true);
             if (!this.next()) {
                 this._killActiveEncodings();
                 this._stopEngines();
                 this._unbindVideo();
-                this.state = 'paused';
+                this.state = 'idle';
                 this.hasVideoFrame = false;
                 this.fps = 0;
                 this.positionSec = 0;
@@ -771,6 +772,9 @@ class MordfinPlayer {
                 this.bmwClockAt = 0;
                 this.bmwAudioStartedAt = 0;
                 this._emit();
+                if (typeof this.onQueueEnded === 'function') {
+                    try { this.onQueueEnded(); } catch (e) {}
+                }
             }
         } finally {
             this._ending = false;
