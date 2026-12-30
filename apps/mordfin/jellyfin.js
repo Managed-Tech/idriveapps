@@ -17,9 +17,10 @@ const https = require('https');
 const urlMod = require('url');
 const querystring = require('querystring');
 const { normalizeServerUrl } = require('./config');
+const { MguUplink } = require('./uplink');
 
 const CLIENT_NAME = 'Mordfin';
-const CLIENT_VERSION = '1.0.0';
+const CLIENT_VERSION = '1.0.1';
 const DEVICE_NAME = 'BMW MGU';
 const TICKS_PER_SEC = 10000000;
 
@@ -28,9 +29,10 @@ function escHeader(s) {
 }
 
 class JellyfinClient {
-    constructor(cfg, log) {
+    constructor(cfg, log, uplink) {
         this.cfg = cfg;
         this.log = log || { info: () => {}, warn: () => {}, error: () => {} };
+        this.uplink = uplink || new MguUplink(cfg && cfg.dataDir, this.log);
         this.playSessionId = '';
     }
 
@@ -90,6 +92,9 @@ class JellyfinClient {
             };
             if (isHttps && this.cfg.data.allowInsecureTls !== false) {
                 reqOpts.rejectUnauthorized = false;
+            }
+            if (this.uplink) {
+                this.uplink.applyToRequest(reqOpts, parsed.hostname, isHttps);
             }
 
             let settled = false;

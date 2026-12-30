@@ -7,6 +7,7 @@
  *   node kit/tools/test_mordfin.js
  */
 const assert = require('assert');
+const dgram = require('dgram');
 const fs = require('fs');
 const http = require('http');
 const net = require('net');
@@ -23,6 +24,7 @@ const STAGE_JS = path.join(ROOT, 'dist', 'mordfin', 'source', 'javascript');
 const SRC_DIR = fs.existsSync(path.join(STAGE_JS, 'kit', 'record.js')) ? STAGE_JS : null;
 
 const { MordfinConfig, normalizeServerUrl } = require(path.join(ROOT, 'apps', 'mordfin', 'config'));
+const { MguUplink, StreamBridge, encodeDnsQuery, parseDnsResponse } = require(path.join(ROOT, 'apps', 'mordfin', 'uplink'));
 const { JellyfinClient, fmtTime, fmtDuration } = require(path.join(ROOT, 'apps', 'mordfin', 'jellyfin'));
 const { SetupServer } = require(path.join(ROOT, 'apps', 'mordfin', 'setup_server'));
 const { MgvfWriter, MordfinPlayer, MGVF_MAGIC, MGVF_HEADER_BYTES } = require(path.join(ROOT, 'apps', 'mordfin', 'player'));
@@ -321,6 +323,95 @@ function httpJson(port, method, urlPath, bodyObj) {
         assert.strictEqual(dec.data[off], 0x00);
         assert.strictEqual(dec.data[off + 1], 0xa4);
         assert.strictEqual(dec.data[off + 2], 0xdc);
+    });
+
+    await test('uplink: mgu-uplink UDP DNS resolver, lease cache, offline check, and StreamBridge', async () => {
+        const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'mordfin-up-'));
+        const leaseFile = path.join(tmp, 'uplink.json');
+        const statusFile = path.join(tmp, 'status.json');
+
+        // Start a mock RFC 1035 UDP DNS server returning 203.0.113.42 for jelly.mordco.com
+        const dnsSrv = dgram.createSocket('udp4');
+        let dnsHits = 0;
+        dnsSrv.on('message', (msg, rinfo) => {
+            dnsHits++;
+            const txId = msg.readUInt16BE(0);
+            // Echo header with QR=1, RA=1, ANCOUNT=1 + question + compressed pointer answer (203.0.113.42)
+            const qSection = msg.slice(12);
+            const hdr = Buffer.alloc(12);
+            hdr.writeUInt16BE(txId, 0);
+            hdr.writeUInt16BE(0x8180, 2);
+            hdr.writeUInt16BE(1, 4);
+            hdr.writeUInt16BE(1, 6);
+            const ans = Buffer.from([
+                0xc0, 0x0c,             // pointer to QNAME at offset 12
+                0x00, 0x01, 0x00, 0x01, // TYPE=A, CLASS=IN
+                0x00, 0x00, 0x00, 0x3c, // TTL=60
+                0x00, 0x04,             // RDLENGTH=4
+                203, 0, 113, 42,        // 203.0.113.42
+            ]);
+            const resp = Buffer.concat([hdr, qSection, ans]);
+            dnsSrv.send(resp, 0, resp.length, rinfo.port, rinfo.address);
+        });
+        await new Promise((res) => dnsSrv.bind(0, '127.0.0.1', res));
+        const dnsPort = dnsSrv.address().port;
+
+        // Offline state: status.json exists without uplink.json
+        fs.writeFileSync(statusFile, JSON.stringify({ state: 'idle', kind: 'wifi' }));
+        const up = new MguUplink(tmp, null, { appLeaseFile: leaseFile, sharedLeaseFile: path.join(tmp, 'none'), statusFile, dnsPort });
+        assert.strictEqual(up.summary().online, false);
+        let offlineErr = null;
+        try { await up.resolve4('jelly.mordco.com'); } catch (e) { offlineErr = e; }
+        assert(offlineErr && /offline/i.test(offlineErr.message), 'offline error reported');
+
+        // Online state: write uplink.json lease
+        fs.writeFileSync(leaseFile, JSON.stringify({
+            interface: 'wlan1',
+            ip: '127.0.0.1',
+            prefix: 24,
+            router: '127.0.0.1',
+            dns: ['127.0.0.1'],
+            dnsSource: '127.0.0.1',
+            updated: '2026-12-29T00:00:01Z',
+        }));
+        assert.strictEqual(up.summary().online, true);
+        const ips = await up.resolve4('jelly.mordco.com');
+        assert.deepStrictEqual(ips, ['203.0.113.42']);
+        assert.strictEqual(dnsHits, 1);
+
+        // Cached hit on lookup()
+        const looked = await new Promise((res, rej) => up.lookup('jelly.mordco.com', {}, (e, ip, fam) => (e ? rej(e) : res([ip, fam]))));
+        assert.deepStrictEqual(looked, ['203.0.113.42', 4]);
+        assert.strictEqual(dnsHits, 1);
+
+        // StreamBridge test against a local mock media server
+        const mediaSrv = http.createServer((req, res) => {
+            res.writeHead(200, { 'Content-Type': 'video/mp4' });
+            res.end('FAKE_MP4_STREAM_DATA');
+        });
+        await new Promise((res) => mediaSrv.listen(0, '127.0.0.1', res));
+        const mediaPort = mediaSrv.address().port;
+        const bridge = new StreamBridge(up, true);
+        const localUrl = await bridge.start('http://127.0.0.1:' + mediaPort + '/Videos/m1/stream.mp4');
+        const body = await new Promise((res, rej) => {
+            http.get(localUrl, (r) => {
+                const chunks = [];
+                r.on('data', (c) => chunks.push(c));
+                r.on('end', () => res(Buffer.concat(chunks).toString('utf8')));
+            }).on('error', rej);
+        });
+        assert.strictEqual(body, 'FAKE_MP4_STREAM_DATA');
+
+        bridge.stop();
+        mediaSrv.close();
+        dnsSrv.close();
+    });
+
+    await test('build: dist/mordfin/source/package.json declares mguInternet: true', () => {
+        const pkgFile = path.join(ROOT, 'dist', 'mordfin', 'source', 'package.json');
+        if (!fs.existsSync(pkgFile)) return;
+        const pkg = JSON.parse(fs.readFileSync(pkgFile, 'utf8'));
+        assert.strictEqual(pkg.mguInternet, true, 'package.json must have mguInternet: true for mgu-uplink');
     });
 
     await test('formatters: fmtTime and fmtDuration', () => {

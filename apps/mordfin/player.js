@@ -21,6 +21,7 @@ const os = require('os');
 const path = require('path');
 const { spawn, spawnSync } = require('child_process');
 const { ticksToSec } = require('./jellyfin');
+const { StreamBridge } = require('./uplink');
 
 const MGVF_MAGIC = 0x4656474d; // "MGVF"
 const MGVF_HEADER_BYTES = 64;
@@ -223,6 +224,7 @@ class MordfinPlayer {
 
         this.ffProc = null;
         this.audioProc = null;
+        this.bridge = new StreamBridge(jf && jf.uplink, cfg && cfg.data && cfg.data.allowInsecureTls !== false, ctx.log);
         this.clockTimer = null;
         this.reportTimer = null;
         this.gen = 0;
@@ -236,6 +238,7 @@ class MordfinPlayer {
 
         process.on('exit', () => {
             this._killProcs();
+            this.bridge.stop();
             this.mgvf.unlink();
         });
     }
@@ -413,6 +416,7 @@ class MordfinPlayer {
     }
 
     _killProcs() {
+        this.bridge.stop();
         [this.ffProc, this.audioProc].forEach((p) => {
             if (!p) return;
             try { p.kill('SIGTERM'); } catch (e) {}
@@ -524,6 +528,26 @@ class MordfinPlayer {
             return;
         }
 
+        // When mgu-uplink is active (or HTTPS stream), proxy through our local 127.0.0.1 StreamBridge
+        // so FFmpeg never depends on offline /etc/resolv.conf or FFmpeg TLS/SNI support.
+        const useBridge = !!(this.jf && this.jf.uplink && this.jf.uplink.isPresent());
+        const inputPromise = useBridge ? this.bridge.start(url) : Promise.resolve(url);
+
+        this.state = 'loading';
+        this._emit();
+
+        inputPromise.then((ffUrl) => {
+            if (this.gen !== myGen) return;
+            this._spawnFfmpeg(myGen, ffUrl, quality);
+        }, (e) => {
+            if (this.gen !== myGen) return;
+            this.state = 'error';
+            this.errorMsg = 'Stream bridge failed: ' + (e && e.message || e);
+            this._emit();
+        });
+    }
+
+    _spawnFfmpeg(myGen, url, quality) {
         const audioMode = this._chooseAudioBackend();
         this.audioBackend = audioMode;
         const env = Object.assign({}, process.env);
@@ -567,8 +591,6 @@ class MordfinPlayer {
             args.push('-f', 'null', '-');
         }
 
-        this.state = 'loading';
-        this._emit();
         this.log.info('player: spawning ffmpeg (' + (this.audioOnly ? 'audio-only' : (dim.w + 'x' + dim.h)) + ', audio=' + audioMode + ')');
 
         const stdio = this.audioOnly

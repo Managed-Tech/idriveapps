@@ -17,6 +17,7 @@ const qr = require('./kit/qr');
 const parkedMod = require('./kit/parked');
 
 const { MordfinConfig, normalizeServerUrl } = require('./config');
+const { MguUplink } = require('./uplink');
 const { JellyfinClient, ticksToSec, fmtTime, fmtDuration } = require('./jellyfin');
 const { ArtCache } = require('./art');
 const { SetupServer } = require('./setup_server');
@@ -112,7 +113,9 @@ mgu.run({
     async start(ctx) {
         const { ui, settings, log, dataDir } = ctx;
         const cfg = new MordfinConfig(dataDir, log);
-        const jf = new JellyfinClient(cfg, log);
+        const uplink = new MguUplink(dataDir, log);
+        const jf = new JellyfinClient(cfg, log, uplink);
+        log.info('mordfin: ' + uplink.summary().label);
         const art = new ArtCache(jf, dataDir, log, ctx.display);
         const player = new MordfinPlayer(ctx, cfg, jf);
         const parked = parkedMod.watch(ctx, log);
@@ -1151,15 +1154,17 @@ mgu.run({
                 }, { key: 'btnDemo', color: demoOn ? AMBER : null });
             }
 
-            // MGU Runtime / Toolchain Diagnostics bar at bottom of left panel
-            const dy = 44 + fullH - 72;
-            cv.fillRect(44, dy - 10, 880, 1, withAlpha(t.text, 0.14));
+            // MGU Runtime / Toolchain & Uplink Diagnostics bar at bottom of left panel
+            const dy = 44 + fullH - 84;
+            cv.fillRect(44, dy - 8, 880, 1, withAlpha(t.text, 0.14));
+            const up = uplink.summary();
+            cv.text(clipText(cv, up.label, 18, 880, { font: 'bold' }), 44, dy + 18, 18, up.online ? GREEN : RED, { font: 'bold' });
             const tools = player.tools;
             const ffTxt = tools.ffmpeg ? 'FFmpeg: OK' : 'FFmpeg: MISSING';
             const audTxt = 'Audio: ' + (tools.ffmpegPulse ? 'Pulse' : tools.pacat ? 'pacat' : tools.ffmpegAlsa ? 'ALSA' : tools.aplay ? 'aplay' : 'none');
             const gpuVid = ctx.display && ctx.display.hasVideo && ctx.display.hasVideo() ? 'GPU Video: READY' : 'GPU Video: STANDBY';
-            cv.text(ffTxt + '   ·   ' + audTxt + '   ·   ' + gpuVid, 44, dy + 22, 18, tools.ffmpeg ? GREEN : AMBER, { font: 'bold' });
-            cv.text('Config: ' + clipText(cv, cfg.file, 16, 880), 44, dy + 48, 16, t.dim);
+            cv.text(ffTxt + '   ·   ' + audTxt + '   ·   ' + gpuVid, 44, dy + 44, 17, tools.ffmpeg ? GREEN : AMBER, { font: 'bold' });
+            cv.text('Config: ' + clipText(cv, cfg.file, 15, 880), 44, dy + 68, 15, t.dim);
 
             // Right panel: Phone QR Web Setup + Quick Connect Code Display
             G.panel(cv, t, 964, 44, 612, fullH, 'Phone Setup (QR) & Quick Connect');
