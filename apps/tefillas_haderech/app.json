@@ -1,0 +1,148 @@
+{
+  "id": "tefillas_haderech",
+  "title": "Tefillas Haderech",
+  "description": "Full-screen Traveler's Prayer (Tefillas Haderech) for BMW MGU (iDrive 7 & 8) with Ashkenaz, Sefard, and Edot HaMizrach nusachim, Hebrew, English, transliteration, bilingual view, and liturgical themes",
+  "version": "1.0.0",
+  "vendor": "custom",
+  "loggingId": "OATH",
+  "iconGlyph": "TH",
+  "mguHmi": ["ID7", "ID8"],
+  "requires": {
+    "idrive7-renderd": "2.1.18",
+    "mgu-inputgate": "1.1.0"
+  },
+  "signals": {},
+  "screens": [
+    {
+      "name": "MAIN",
+      "kind": "canvas",
+      "title": "Tefillas Haderech",
+      "buttons": [
+        ["BTN_VIEW", "Language"],
+        ["BTN_NUSACH", "Nusach"],
+        ["BTN_THEME", "Theme"],
+        ["BTN_SETTINGS", "Settings"]
+      ]
+    }
+  ],
+  "settings": [
+    {
+      "key": "nusach",
+      "label": "Nusach (Tradition)",
+      "type": "choice",
+      "default": "ashkenaz",
+      "options": [
+        ["ashkenaz", "Ashkenaz"],
+        ["sefard", "Sefard / Ari"],
+        ["edot", "Edot HaMizrach"]
+      ]
+    },
+    {
+      "key": "viewMode",
+      "label": "Display language",
+      "type": "choice",
+      "default": "he",
+      "options": [
+        ["he", "Hebrew"],
+        ["bilingual", "Hebrew + English"],
+        ["en", "English"],
+        ["tr", "Transliteration"]
+      ]
+    },
+    {
+      "key": "prayerTheme",
+      "label": "Prayer theme",
+      "type": "choice",
+      "default": "midnight_gold",
+      "options": [
+        ["midnight_gold", "Midnight Gold"],
+        ["parchment", "Warm Parchment"],
+        ["night_amber", "Night Amber"],
+        ["sapphire_ivory", "Sapphire Ivory"]
+      ]
+    },
+    {
+      "key": "textSize",
+      "label": "Text size",
+      "type": "choice",
+      "default": "auto",
+      "options": [
+        ["auto", "Auto (Fit screen)"],
+        ["large", "Large"],
+        ["xlarge", "Extra Large"],
+        ["compact", "Compact"]
+      ]
+    },
+    {
+      "key": "align",
+      "label": "Text alignment",
+      "type": "choice",
+      "default": "center",
+      "options": [
+        ["center", "Centered (Klaf)"],
+        ["siddur", "Siddur (Side-aligned)"]
+      ]
+    },
+    {
+      "key": "returnSameDay",
+      "label": "Include same-day return",
+      "type": "bool",
+      "default": true
+    },
+    {
+      "key": "closingVerses",
+      "label": "Show closing verses (Pesukim)",
+      "type": "bool",
+      "default": false
+    },
+    {
+      "key": "controlsMode",
+      "label": "On-screen controls",
+      "type": "choice",
+      "default": "auto",
+      "options": [
+        ["auto", "Auto-hide (Tap to show)"],
+        ["always", "Always visible"],
+        ["hidden", "Pure prayer (Tap to show)"]
+      ]
+    },
+    {
+      "key": "hideLeftBar",
+      "label": "Hide left Home/Back bar",
+      "type": "bool",
+      "default": true
+    },
+    {
+      "key": "theme",
+      "label": "Settings sheet theme",
+      "type": "choice",
+      "default": "amber",
+      "options": [
+        ["amber", "Night Amber"],
+        ["m_tricolour", "M Tricolour"],
+        ["ice", "Ice White"],
+        ["m_red", "M Red"]
+      ]
+    },
+    {
+      "key": "layout",
+      "label": "Screen layout",
+      "type": "choice",
+      "default": "full",
+      "options": [
+        ["full", "Full screen"],
+        ["standard", "Standard"]
+      ]
+    },
+    {
+      "key": "renderer",
+      "label": "Renderer",
+      "type": "choice",
+      "default": "auto",
+      "options": [
+        ["auto", "GPU 60 fps"],
+        ["software", "Software"]
+      ]
+    }
+  ]
+}
