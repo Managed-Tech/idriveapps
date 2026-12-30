@@ -644,8 +644,9 @@ class Widget {
 }
 
 /* ---------------- generic settings screen ---------------- */
-// the app's own rows at the bottom of the settings where the kit draws them (ctx.settingsRow)
+// the app's own rows in Settings where the kit draws them (ctx.settingsRow)
 const settingsRows = [];
+const settingsFirstRows = [];
 function wireSettings(ctx) {
     const { ui, settings } = ctx;
     // hidden settings (kept by the app itself, never on a screen) have no component to look up
@@ -685,7 +686,8 @@ function wireSettings(ctx) {
             // every app's last row: its log as QR codes (qrlog.js), for an issue sent without SSH
             const qrRow = { label: 'QR log', value: 'The app\'s log as codes to photograph', open: () => qrLogSheet({ file: LOG_FILE, app: SPEC.id, version: SPEC.version }) };
             // (the kit's own rows: Stop all at the top, Settings history before the QR log; ctx.kitFirstRows / kitRows)
-            const sh = listSheet(settings, null, { version: SPEC.version, first: ctx.kitFirstRows,
+            const sh = listSheet(settings, null, { version: SPEC.version,
+                first: () => (ctx.kitFirstRows ? ctx.kitFirstRows() : []).concat(settingsFirstRows),
                 extra: () => settingsRows.concat(ctx.kitRows ? ctx.kitRows() : [], [qrRow]) });
             sh.settings = true;
             sh.onClose = () => refresh();
@@ -853,7 +855,7 @@ async function runInner(impl) {
          * draws them (the GPU renderer); value: text or () => text; open(): a sheet (sheet.js) shown in the settings'
          * place, its Back ('close') back to them. The HMI's own settings screen has no such row.
          */
-        settingsRow(row) { if (row && row.label) settingsRows.push(row); },
+        settingsRow(row) { if (row && row.label) (row.first ? settingsFirstRows : settingsRows).push(row); },
         /** Show a sheet (sheet.js) over the page; false where it can't be (software path, other renderers). */
         sheet(sh) { return display.openSheet(sh); },
         /** hideButton(id): leave bar button id out where the kit runs the screen (its job is on the page there). */

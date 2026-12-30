@@ -596,21 +596,22 @@ function httpJson(port, method, urlPath, bodyObj) {
         const settingsMap = { videoQuality: '720p', maxBitrate: '4000000', audioOutput: 'bmw', transcode: 'auto' };
         const fakeCtx = { log: { info() {}, warn() {}, error() {} }, settings: { get: (k) => settingsMap[k] }, signals: mockSignals, video() {} };
         const player = new MordfinPlayer(fakeCtx, cfg, jf);
+        player.bmwAudio.connectSettleMs = 10;
 
         // Verify play -> seekTo(300) -> seekBy(30) on Video restarts both audio & video cleanly at StartTimeTicks,
         // and on Audio-Only / Music uses fast hardware setTime() inside the single closed song file!
         player.play(item, { startSec: 0 });
-        await new Promise((r) => setTimeout(r, 80));
+        await new Promise((r) => setTimeout(r, 140));
         if (subs.currentItemTime) subs.currentItemTime({ elapsed: 5000, total: 10000 });
 
         // Video seek to 300s -> triggers full clean STOP + disconnect + fresh connect + playFile
         player.seekTo(300);
-        await new Promise((r) => setTimeout(r, 320));
+        await new Promise((r) => setTimeout(r, 420));
 
         // Now switch to a Music track -> single closed file -> seekBy(+30) uses fast hardware setTime!
         const song = { Id: 'song1', Name: 'Song 1', Type: 'Audio', RunTimeTicks: 240 * 10000000 };
         player.play(song, { startSec: 0 });
-        await new Promise((r) => setTimeout(r, 320));
+        await new Promise((r) => setTimeout(r, 420));
         if (player.bmwAudio.activeChunk) player.bmwAudio.activeChunk.durMs = 240000;
         if (subs.currentItemTime) subs.currentItemTime({ elapsed: 2000, total: 240000 });
         const connectsBeforeFast = connectCount;
@@ -651,6 +652,111 @@ function httpJson(port, method, urlPath, bodyObj) {
         player.stop();
         await new Promise((r) => setTimeout(r, 80));
         mockJf.close();
+    });
+
+    await test('bmw_audio v1.6: silent playFile auto-recovery watchdog & song resume-from-middle setTime', async () => {
+        // 1. Silent-start auto-recovery watchdog: playFile returns OK but sends NO ticks -> PLAY nudge -> clean reconnect + playFile
+        const wCalls = [];
+        let wConnects = 0;
+        let wPlayFiles = 0;
+        const wSubs = {};
+        const wSignals = {
+            _mockBmwAudio: true,
+            hasNative: () => true,
+            proxy: async (iface) => ({ iface, isAvailable: async () => true, getValue: async () => [] }),
+            on: async (p, name, fn) => { wSubs[name] = fn; },
+            call: async (p, method, params) => {
+                wCalls.push({ method, params });
+                if (method === 'connect') { wConnects++; return { mainConnectionID: 10 + wConnects, amError: 'E_OK' }; }
+                if (method === 'disconnect') return { amError: 'E_OK' };
+                if (method === 'playFile') { wPlayFiles++; return { EntError: 'OK' }; }
+                return { EntError: 'OK' };
+            },
+        };
+        const mkFrame = (fill) => {
+            const b = Buffer.alloc(384, fill);
+            b[0] = 0xff; b[1] = 0xfb; b[2] = 0x94; b[3] = 0x00; // 128 kbps 48kHz, 24ms each
+            return b;
+        };
+        const songFrames = [];
+        for (let i = 0; i < 400; i++) songFrames.push(mkFrame(0x22)); // 400 * 24ms = 9600ms
+        const songBuf = Buffer.concat(songFrames);
+        const mp3Srv = http.createServer((req, res) => {
+            res.writeHead(200, { 'Content-Type': 'audio/mpeg' });
+            res.end(songBuf);
+        });
+        await new Promise((r) => mp3Srv.listen(0, '127.0.0.1', r));
+        const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'mordfin-wd-'));
+
+        const aud = new BmwAudioPlayer({ log: { info() {}, warn() {}, error() {} }, signals: wSignals }, null, {
+            tmpDir,
+            connectSettleMs: 10,
+            watchdogNudgeMs: 60,
+            watchdogReconnectMs: 180,
+        });
+        await aud.playUrl('http://127.0.0.1:' + mp3Srv.address().port + '/silent.mp3', 0, 'mp3');
+        await new Promise((r) => setTimeout(r, 550));
+        assert(wCalls.some((c) => c.method === 'sendButtonEvent' && c.params.button === 'PLAY'), 'watchdog must send PLAY nudge when silent');
+        assert(wConnects >= 2, 'watchdog must auto-reconnect CommandControl when still silent, got ' + wConnects);
+        assert(wPlayFiles >= 2, 'watchdog must re-call playFile after auto-reconnect, got ' + wPlayFiles);
+        await aud.stop();
+
+        // 2. Song resumed from middle (startSec=4): requests StartTimeTicks=0 (not 4s!) and calls setTime(4000),
+        //    and seekGuard ignores initial { elapsed: 0 } tick so Mordfin never resets to 0:00!
+        const reqUrls = [];
+        const songSrv = http.createServer((req, res) => {
+            reqUrls.push(req.url);
+            res.writeHead(200, { 'Content-Type': 'audio/mpeg' });
+            res.end(songBuf);
+        });
+        await new Promise((r) => songSrv.listen(0, '127.0.0.1', r));
+
+        const sCalls = [];
+        const sSubs = {};
+        const sSignals = {
+            _mockBmwAudio: true,
+            hasNative: () => true,
+            proxy: async (iface) => ({ iface, isAvailable: async () => true, getValue: async () => [] }),
+            on: async (p, name, fn) => { sSubs[name] = fn; },
+            call: async (p, method, params) => {
+                sCalls.push({ method, params });
+                if (method === 'connect') return { mainConnectionID: 77, amError: 'E_OK' };
+                if (method === 'playFile') {
+                    // Emit an initial elapsed=0 tick right after playFile (like BMW mediaengine does!)
+                    setTimeout(() => { if (sSubs.currentItemTime) sSubs.currentItemTime({ elapsed: 0, total: 9600 }); }, 15);
+                    return { EntError: 'OK' };
+                }
+                return { EntError: 'OK' };
+            },
+        };
+        const tmpCfg = fs.mkdtempSync(path.join(os.tmpdir(), 'mordfin-res-'));
+        const cfg = new MordfinConfig(tmpCfg);
+        cfg.setSession('http://127.0.0.1:' + songSrv.address().port, { AccessToken: 'T', User: { Id: 'U', Name: 'm' } }, { ServerName: 'JF' });
+        const jf = new JellyfinClient(cfg);
+        const settingsMap = { videoQuality: '720p', maxBitrate: '4000000', audioBitrate: '320000', audioOutput: 'bmw', transcode: 'auto' };
+        const fakeCtx = { log: { info() {}, warn() {}, error() {} }, settings: { get: (k) => settingsMap[k] }, signals: sSignals, video() {} };
+        const player = new MordfinPlayer(fakeCtx, cfg, jf);
+        player.bmwAudio.connectSettleMs = 10;
+
+        const shortSong = { Id: 'rs1', Name: 'Resumed Song', Type: 'Audio', RunTimeTicks: 10 * 10000000 };
+        player.play(shortSong, { startSec: 4 });
+        await new Promise((r) => setTimeout(r, 220));
+        const audioReq = reqUrls.find((u) => u.indexOf('/Audio/rs1/stream.mp3') === 0);
+        assert(audioReq && audioReq.indexOf('StartTimeTicks=') === -1, 'short song resumed from middle must fetch from 0:00 so BMW cluster aligns, got ' + audioReq);
+        assert(sCalls.some((c) => c.method === 'setTime' && c.params.newTimeElapsed === 4000), 'must hardware-seek resumed song to 4000ms');
+        assert(player.positionSec >= 3.8, 'seekGuard must prevent initial elapsed=0 tick from resetting positionSec to 0, got ' + player.positionSec);
+
+        // 3. bmwAudio.resume() with activeChunk=null must reject (never silently hang!)
+        player.bmwAudio.isPaused = true;
+        player.bmwAudio.activeChunk = null;
+        let threw = false;
+        try { await player.bmwAudio.resume(); } catch (e) { threw = true; }
+        assert.strictEqual(threw, true, 'resume() with null activeChunk must reject so player falls back cleanly');
+
+        player.stop();
+        await new Promise((r) => setTimeout(r, 50));
+        mp3Srv.close();
+        songSrv.close();
     });
 
     await test('bmw_audio: closed CBR MP3 frame chunker strips ID3/Xing & seamlessly hands off Chunk 0 -> Chunk 1', async () => {

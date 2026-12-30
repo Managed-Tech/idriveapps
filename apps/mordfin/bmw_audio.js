@@ -206,6 +206,9 @@ class Mp3FrameChunker {
         this.baseOffsetMs = opts.baseOffsetMs || 0;
         this.firstChunkMs = opts.firstChunkMs || FIRST_CHUNK_MS;
         this.nextChunkMs = opts.nextChunkMs || NEXT_CHUNK_MS;
+        this.firstChunkMaxWaitMs = opts.firstChunkMaxWaitMs || 0;
+        this.firstChunkMinMs = opts.firstChunkMinMs || 8000;
+        this.createdAt = Date.now();
         this.getId3Tag = opts.getId3Tag || (() => null);
         this.onChunkReady = opts.onChunkReady || (() => {});
 
@@ -361,7 +364,9 @@ class Mp3FrameChunker {
             this.chunkDurMs += hdr.durMs;
             off += hdr.size;
 
-            if (this.chunkDurMs >= targetMs) {
+            const earlyReady = this.chunkIdx === 0 && this.firstChunkMaxWaitMs > 0 &&
+                this.chunkDurMs >= this.firstChunkMinMs && (Date.now() - this.createdAt) >= this.firstChunkMaxWaitMs;
+            if (this.chunkDurMs >= targetMs || earlyReady) {
                 this._closeCurrent();
                 break; // yield back to caller so backpressure check can run between chunks
             }
@@ -374,6 +379,15 @@ class Mp3FrameChunker {
             this.buf = Buffer.alloc(0);
             this.push(rem);
         }
+    }
+
+    maybeFlushEarly() {
+        if (this.closed || this.chunkIdx !== 0 || this.firstChunkMaxWaitMs <= 0) return false;
+        if (this.chunkDurMs >= this.firstChunkMinMs && (Date.now() - this.createdAt) >= this.firstChunkMaxWaitMs) {
+            this._closeCurrent();
+            return true;
+        }
+        return false;
     }
 
     flush() {
@@ -417,6 +431,9 @@ class BmwAudioPlayer {
         this.allowInsecureTls = opts.allowInsecureTls !== false;
         this.firstChunkMs = opts.firstChunkMs || FIRST_CHUNK_MS;
         this.nextChunkMs = opts.nextChunkMs || NEXT_CHUNK_MS;
+        this.connectSettleMs = opts.connectSettleMs != null ? opts.connectSettleMs : 150;
+        this.watchdogNudgeMs = opts.watchdogNudgeMs != null ? opts.watchdogNudgeMs : 1100;
+        this.watchdogReconnectMs = opts.watchdogReconnectMs != null ? opts.watchdogReconnectMs : 2300;
 
         this.cc = null;
         this.mp = null;
@@ -448,6 +465,9 @@ class BmwAudioPlayer {
         this.seekGuard = null;
         this.tickWaiter = null;
         this.chunkFallbackTimer = null;
+        this.startWatchdogTimer = null;
+        this.earlyChunkTimer = null;
+        this._startRetries = 0;
 
         this.onTime = opts.onTime || (() => {});
         this.onState = opts.onState || (() => {});
@@ -542,6 +562,7 @@ class BmwAudioPlayer {
             this.seekGuard = null;
         }
         this.sawTickInChunk = true;
+        this._clearStartWatchdog();
         this.elapsedMs = el;
         const base = this.activeChunk ? this.activeChunk.startOffsetMs : this.baseOffsetMs;
         this.onTime(base + el, tot);
@@ -585,6 +606,103 @@ class BmwAudioPlayer {
         }
     }
 
+    _clearStartWatchdog() {
+        if (this.startWatchdogTimer) {
+            clearTimeout(this.startWatchdogTimer);
+            this.startWatchdogTimer = null;
+        }
+    }
+
+    _clearEarlyChunkTimer() {
+        if (this.earlyChunkTimer) {
+            clearInterval(this.earlyChunkTimer);
+            this.earlyChunkTimer = null;
+        }
+    }
+
+    /**
+     * Post-playFile watchdog: if BMW mediaengine accepted playFile() with OK but hasn't started
+     * ticking/playing audio, first send a PLAY button nudge; if still silent, automatically run
+     * one clean STOP -> disconnect -> connect -> playFile recovery (eliminating manual Pause/Play!).
+     */
+    _armStartWatchdog(chunk, myGen, targetSeekMs) {
+        this._clearStartWatchdog();
+        if (!(this.watchdogNudgeMs > 0)) return;
+        const nudgeMs = this.watchdogNudgeMs;
+        const reconnGapMs = Math.max(100, this.watchdogReconnectMs - nudgeMs);
+        this.startWatchdogTimer = setTimeout(() => {
+            this.startWatchdogTimer = null;
+            if (this.gen !== myGen || !this.playing || this.isPaused || this.activeChunk !== chunk || this.sawTickInChunk) return;
+            this.log.warn('bmw_audio: no tick after ' + nudgeMs + 'ms — sending PLAY nudge');
+            this._enqueue(async () => {
+                if (this.gen !== myGen || !this.playing || this.isPaused || this.activeChunk !== chunk || this.sawTickInChunk) return;
+                if (this.mp) {
+                    await this.signals.call(this.mp, 'sendButtonEvent', { button: 'PLAY', action: 'PRESS' }, 2000).catch(() => {});
+                    await this.signals.call(this.mp, 'sendButtonEvent', { button: 'PLAY', action: 'RELEASE' }, 1500).catch(() => {});
+                }
+            });
+            if (this._startRetries >= 1) return;
+            this.startWatchdogTimer = setTimeout(() => {
+                this.startWatchdogTimer = null;
+                if (this.gen !== myGen || !this.playing || this.isPaused || this.activeChunk !== chunk || this.sawTickInChunk) return;
+                this._startRetries++;
+                this.log.warn('bmw_audio: still silent after PLAY nudge — auto-reconnecting BMW audio route');
+                this._enqueue(async () => {
+                    if (this.gen !== myGen || !this.playing || this.isPaused || this.activeChunk !== chunk || this.sawTickInChunk) return;
+                    this.playReady = false;
+                    if (this.mp) {
+                        await this.signals.call(this.mp, 'sendButtonEvent', { button: 'STOP', action: 'PRESS' }, 2000).catch(() => {});
+                        await this.signals.call(this.mp, 'sendButtonEvent', { button: 'STOP', action: 'RELEASE' }, 1500).catch(() => {});
+                        await sleep(100);
+                    }
+                    if (this.gen !== myGen || !this.playing || this.isPaused) return;
+                    const ok = await this._ensureRoute(true, myGen);
+                    if (!ok || this.gen !== myGen || !this.playing || this.isPaused) return;
+                    const p = await this.signals.call(this.mp, 'playFile', { path: chunk.path, languageCode: LANG_CODE }, 5000).catch(() => null);
+                    if (this.gen !== myGen || !this.playing || this.isPaused) return;
+                    this.log.info('bmw_audio: auto-recover playFile -> ' + JSON.stringify(p));
+                    if (p && p.EntError === 'OK') {
+                        this.playStartedAt = Date.now();
+                        this.sawTickInChunk = false;
+                        if (targetSeekMs > 500) {
+                            this.seekGuard = { targetMs: Math.round(targetSeekMs), at: Date.now() };
+                        }
+                        this.playReady = true;
+                        if (targetSeekMs > 500) {
+                            await this._applySeekAfterPlay(targetSeekMs, myGen);
+                        }
+                    }
+                });
+            }, reconnGapMs);
+            if (this.startWatchdogTimer.unref) this.startWatchdogTimer.unref();
+        }, nudgeMs);
+        if (this.startWatchdogTimer.unref) this.startWatchdogTimer.unref();
+    }
+
+    async _applySeekAfterPlay(targetMs, myGen) {
+        const ms = Math.max(1, Math.round(targetMs));
+        await new Promise((res) => {
+            this.tickWaiter = res;
+            setTimeout(() => { if (this.tickWaiter === res) { this.tickWaiter = null; res(); } }, 2000);
+        });
+        if (this.gen !== myGen || !this.playing || this.isPaused) return;
+        this.seekGuard = { targetMs: ms, at: Date.now() };
+        let r = await this.signals.call(this.mp, 'setTime', { newTimeElapsed: ms }, 3000).catch(() => null);
+        if (this.gen !== myGen || !this.playing || this.isPaused) return;
+        if (!r || r.EntError !== 'OK') {
+            await sleep(220);
+            if (this.gen !== myGen || !this.playing || this.isPaused) return;
+            this.seekGuard = { targetMs: ms, at: Date.now() };
+            r = await this.signals.call(this.mp, 'setTime', { newTimeElapsed: ms }, 3000).catch(() => null);
+        }
+        if (r && r.EntError === 'OK') {
+            this.elapsedMs = ms;
+            const base = this.activeChunk ? this.activeChunk.startOffsetMs : this.baseOffsetMs;
+            this.onTime(base + ms, this.totalMs);
+            this.log.info('bmw_audio: initial/resume setTime -> ' + ms + ' ms');
+        }
+    }
+
     _armChunkFallbackTimer(chunk, myGen) {
         this._clearChunkTimer();
         if (!chunk || !(chunk.durMs > 0)) return;
@@ -605,6 +723,7 @@ class BmwAudioPlayer {
         this.advancing = true;
         this.playReady = false;
         this._clearChunkTimer();
+        this._clearStartWatchdog();
 
         if (this.readyChunks.length > 0) {
             const next = this.readyChunks.shift();
@@ -704,10 +823,15 @@ class BmwAudioPlayer {
             throw new Error('BMW audio connect failed: ' + (r && r.amError));
         }
         this.connId = (r.mainConnectionID !== undefined && r.mainConnectionID !== null) ? r.mainConnectionID : -1;
+        // Let BMW AudioManager finish DSP/sink unmute routing before MediaPlayer.playFile() fires
+        if (this.connectSettleMs > 0) {
+            await sleep(this.connectSettleMs);
+            if (this.gen !== myGen) return false;
+        }
         return true;
     }
 
-    _playChunkQueued(chunk, myGen, forceFresh) {
+    _playChunkQueued(chunk, myGen, forceFresh, initialSeekMs) {
         return this._enqueue(async () => {
             if (this.gen !== myGen) return;
             const prevFile = this.activeChunk ? this.activeChunk.path : '';
@@ -727,14 +851,25 @@ class BmwAudioPlayer {
             if (!p || p.EntError !== 'OK') {
                 throw new Error('BMW playFile failed: ' + (p && p.EntError));
             }
+            const wantSeek = (initialSeekMs > 500 && chunk.durMs > initialSeekMs + 1500) ? Math.round(initialSeekMs) : 0;
             this.activeChunk = chunk;
             this.currentFile = chunk.path;
-            this.elapsedMs = 0;
+            this.elapsedMs = wantSeek;
             this.totalMs = chunk.durMs;
             this.sawTickInChunk = false;
+            this._startRetries = 0;
             this.playStartedAt = Date.now();
+            if (wantSeek > 0) {
+                // Guard BEFORE playReady=true so initial {elapsed: 0} tick never flashes seek bar back to 0:00!
+                this.seekGuard = { targetMs: wantSeek, at: Date.now() };
+            }
             this.playReady = true;
-            this._armChunkFallbackTimer(chunk, myGen);
+            if (wantSeek > 0) {
+                await this._applySeekAfterPlay(wantSeek, myGen);
+            }
+            const remMs = Math.max(1000, chunk.durMs - wantSeek);
+            this._armChunkFallbackTimer({ durMs: remMs, index: chunk.index, path: chunk.path, startOffsetMs: chunk.startOffsetMs }, myGen);
+            this._armStartWatchdog(chunk, myGen, wantSeek);
 
             // Clean up finished previous chunk file after mediaengine switched to the new chunk
             if (prevFile && prevFile !== chunk.path) {
@@ -791,6 +926,8 @@ class BmwAudioPlayer {
         this.advancing = false;
         this.seekGuard = null;
         this._clearChunkTimer();
+        this._clearStartWatchdog();
+        this._clearEarlyChunkTimer();
         this._abortDownload();
         this._ensureTmpDir();
 
@@ -823,7 +960,7 @@ class BmwAudioPlayer {
                         cachedId3 = buildId3v23Tag(meta);
                     }
                 }).catch(() => {}),
-                sleep(1500),
+                sleep(650),
             ]);
         }
 
@@ -831,7 +968,7 @@ class BmwAudioPlayer {
         if (this.gen !== myGen) return;
         if (!ok) throw new Error(this.initError || 'BMW MediaPlayer unavailable');
 
-        // Give cover JPEG up to 1.5s to arrive (usually <200ms or cached) before Chunk 0 writes to disk
+        // Give cover JPEG up to 650ms (runs in parallel with init()) so Chunk 0 embeds APIC without stalling start
         await coverWait;
         if (this.gen !== myGen) return;
 
@@ -860,6 +997,8 @@ class BmwAudioPlayer {
             this._cleanupFiles(prefix);
         }
 
+        const initialSeekMs = metaOpts.initialSeekMs > 500 ? Math.round(metaOpts.initialSeekMs) : 0;
+
         return new Promise((resolve, reject) => {
             let started = false;
             const onChunkReady = (chunk) => {
@@ -869,7 +1008,8 @@ class BmwAudioPlayer {
                 }
                 if (!started) {
                     started = true;
-                    this._playChunkQueued(chunk, myGen, true).then(() => resolve(), (err) => {
+                    this._clearEarlyChunkTimer();
+                    this._playChunkQueued(chunk, myGen, true, initialSeekMs).then(() => resolve(), (err) => {
                         if (this.gen === myGen) { this.playing = false; this.playReady = false; reject(err); }
                     });
                     return;
@@ -895,10 +1035,22 @@ class BmwAudioPlayer {
                 baseOffsetMs: this.baseOffsetMs,
                 firstChunkMs: metaOpts.firstChunkMs || this.firstChunkMs,
                 nextChunkMs: metaOpts.nextChunkMs || this.nextChunkMs,
+                firstChunkMaxWaitMs: metaOpts.firstChunkMaxWaitMs || 0,
+                firstChunkMinMs: metaOpts.firstChunkMinMs || 8000,
                 getId3Tag: () => cachedId3,
                 onChunkReady: onChunkReady,
             });
             this.chunker = chunker;
+            if (metaOpts.firstChunkMaxWaitMs > 0) {
+                this.earlyChunkTimer = setInterval(() => {
+                    if (this.gen !== myGen || started || this.chunker !== chunker) {
+                        this._clearEarlyChunkTimer();
+                        return;
+                    }
+                    chunker.maybeFlushEarly();
+                }, 400);
+                if (this.earlyChunkTimer.unref) this.earlyChunkTimer.unref();
+            }
 
             const doReq = (targetUrl, redirects) => {
                 let parsed;
@@ -974,6 +1126,7 @@ class BmwAudioPlayer {
         this.isPaused = true;
         this.playReady = false;
         this._clearChunkTimer();
+        this._clearStartWatchdog();
         this.pausedAtMs = this.elapsedMs;
         return this._enqueue(async () => {
             if (this.mp) {
@@ -984,7 +1137,11 @@ class BmwAudioPlayer {
     }
 
     async resume() {
-        if (!this.isPaused || !this.activeChunk) return;
+        if (!this.isPaused) return;
+        if (!this.activeChunk) {
+            this.isPaused = false;
+            throw new Error('No active BMW audio chunk to resume');
+        }
         const myGen = this.gen;
         const ch = this.activeChunk;
         const targetMs = this.pausedAtMs;
@@ -998,18 +1155,19 @@ class BmwAudioPlayer {
             if (this.gen !== myGen) return;
             if (!p || p.EntError !== 'OK') throw new Error('BMW resume playFile failed: ' + (p && p.EntError));
             this.playStartedAt = Date.now();
+            this.sawTickInChunk = false;
+            this._startRetries = 0;
+            if (targetMs > 500) {
+                // Guard BEFORE playReady=true so initial {elapsed: 0} tick never flashes seek bar back to 0:00!
+                this.seekGuard = { targetMs: Math.round(targetMs), at: Date.now() };
+            }
             this.playReady = true;
             if (targetMs > 500) {
-                await new Promise((res) => {
-                    this.tickWaiter = res;
-                    setTimeout(() => { if (this.tickWaiter === res) { this.tickWaiter = null; res(); } }, 2500);
-                });
-                if (this.gen !== myGen) return;
-                this.seekGuard = { targetMs: Math.round(targetMs), at: Date.now() };
-                await this.signals.call(this.mp, 'setTime', { newTimeElapsed: Math.max(1, Math.round(targetMs)) }, 3000).catch(() => {});
+                await this._applySeekAfterPlay(targetMs, myGen);
             }
             const remMs = Math.max(1000, (ch.durMs || this.totalMs) - targetMs);
             this._armChunkFallbackTimer({ durMs: remMs, index: ch.index, path: ch.path, startOffsetMs: ch.startOffsetMs }, myGen);
+            this._armStartWatchdog(ch, myGen, targetMs);
         });
     }
 
@@ -1027,6 +1185,8 @@ class BmwAudioPlayer {
         this.playing = false;
         this.isPaused = false;
         this._clearChunkTimer();
+        this._clearStartWatchdog();
+        this._clearEarlyChunkTimer();
         this._abortDownload();
         this.readyChunks = [];
         this.activeChunk = null;

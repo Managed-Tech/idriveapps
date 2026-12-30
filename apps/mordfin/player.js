@@ -572,7 +572,7 @@ class MordfinPlayer {
         if (!this.item || (this.state !== 'playing' && this.state !== 'loading')) return;
         this._updateClock();
         this.state = 'paused';
-        if (this.audioBackend === 'bmw' && this.bmwAudio.playing) {
+        if (this.audioBackend === 'bmw' && this.bmwAudio.playing && this.bmwAudio.activeChunk) {
             this.bmwAudio.pause().catch(() => {});
             if (this.wasmVideo) this.wasmVideo.setPaused(true);
             this._stopTimers();
@@ -587,7 +587,7 @@ class MordfinPlayer {
 
     resume() {
         if (!this.item || this.state === 'playing') return;
-        if (this.audioBackend === 'bmw' && this.bmwAudio.isPaused) {
+        if (this.audioBackend === 'bmw' && this.bmwAudio.isPaused && this.bmwAudio.activeChunk) {
             this.state = 'playing';
             this.playStartedAt = Date.now();
             this.bmwClockMs = Math.max(0, (this.positionSec - this.startAnchorSec) * 1000);
@@ -884,9 +884,10 @@ class MordfinPlayer {
 
         const audioBitrate = parseInt(this.ctx.settings.get('audioBitrate'), 10) || 320000;
         const isShortMusic = !this.isVideoItem(this.item) && this.durationSec > 0 && this.durationSec <= 600;
-        // For songs (<= 10 min), keep the entire song in ONE closed file so the BMW cluster bar matches 0:00..END 1:1!
-        // For movies/episodes, fast-start with a 30s Chunk 0 then ~12 MiB background chunks (~5 min @ 320k).
-        const firstChunkMs = isShortMusic ? 610000 : 30000;
+        // For songs (<= 10 min), always fetch from 0:00 in ONE closed file (with a fast-start cap if cellular is slow)
+        // and hardware-seek via setTime(startSec) when resuming from middle so BOTH Mordfin & BMW cluster align 1:1!
+        // For movies/episodes, fast-start with a 16s Chunk 0 (~640 KiB @ 320k) then ~12 MiB background chunks.
+        const firstChunkMs = isShortMusic ? 610000 : 16000;
         const nextChunkMs = Math.min(600000, Math.max(240000, Math.round((12 * 1024 * 1024 * 8000) / audioBitrate)));
 
         // 1. Start BMW native speaker audio via CommandControl (0xB020) + MediaPlayer (0xB042)
@@ -894,15 +895,26 @@ class MordfinPlayer {
             const startFreshAudio = () => {
                 const audioSid = this.jf.nextPlaySessionId('a');
                 this.activeSessionIds.push(audioSid);
-                const mp3Url = this.jf.audioMp3Url(this.item, startSec, audioSid, {
+                const streamStartSec = isShortMusic ? 0 : startSec;
+                const mp3Url = this.jf.audioMp3Url(this.item, streamStartSec, audioSid, {
                     audioBitrate: audioBitrate,
                 });
                 const meta = this._clusterMeta(this.item);
                 meta.coverPromise = this.jf && this.jf.fetchCoverJpeg ? this.jf.fetchCoverJpeg(this.item) : null;
                 meta.firstChunkMs = firstChunkMs;
                 meta.nextChunkMs = nextChunkMs;
+                if (isShortMusic) {
+                    if (startSec > 0.5) {
+                        meta.initialSeekMs = Math.round(startSec * 1000);
+                        meta.firstChunkMaxWaitMs = 4500;
+                        meta.firstChunkMinMs = Math.min(600000, Math.round((startSec + 8) * 1000));
+                    } else {
+                        meta.firstChunkMaxWaitMs = 2800;
+                        meta.firstChunkMinMs = 10000;
+                    }
+                }
                 this.log.info('player: starting BMW MediaPlayer audio stream @ ' + Math.round(startSec) + 's (' + Math.round(audioBitrate / 1000) + ' kbps, ' + audioSid + ')');
-                this.bmwAudio.playUrl(mp3Url, startSec, 'mp3', meta).then(() => {
+                this.bmwAudio.playUrl(mp3Url, streamStartSec, 'mp3', meta).then(() => {
                     if (this.gen !== myGen) return;
                     this.state = 'playing';
                     this.bmwAudioStartedAt = Date.now();

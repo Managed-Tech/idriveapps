@@ -2,18 +2,18 @@
 /**
  * main.js - Mordfin: Jellyfin media client for BMW MGU (iDrive 7 & 8).
  *
- * iOS Liquid Glass UI built on idrive7-apps kit runtime (mgu-render/1 60 fps GPU + software fallback):
- *   - Home:    Continue Watching, Next Up, Libraries dock, Floating Liquid Glass Mini-Player
- *   - Library: Full drill-down (Libraries -> Movies / Series -> Seasons -> Episodes / Albums -> Tracks)
- *   - Search:  Liquid Glass on-screen keyboard (English + Hebrew) + live Jellyfin search
- *   - Player:  True edge-to-edge Full Screen hardware video (Fit/Zoom/Fill), auto-hiding glass OSD,
- *              pixel-exact touch scrub bar, Audio / Driving Mode, auto-return to source list on finish
- *   - Connect: Phone QR Web Setup (port 8097), Jellyfin Quick Connect, manual keyboard sign-in
+ * Sleek flat OLED-dark UI built on idrive7-apps kit runtime (mgu-render/1 60 fps GPU + software fallback):
+ *   - Home:     Continue Watching, Next Up, Libraries dock, Floating Mini-Player
+ *   - Library:  Full drill-down (Libraries -> Movies / Series -> Seasons -> Episodes / Albums -> Tracks)
+ *   - Search:   Flat modern on-screen keyboard (English + Hebrew) + live Jellyfin search
+ *   - Player:   True edge-to-edge Full Screen hardware video (Fit/Zoom/Fill), minimal OSD,
+ *               pixel-exact touch scrub bar, Audio / Driving Mode, auto-return on finish
+ *   - Settings: Top-level "Jellyfin Server & Account" Connect sheet (Phone QR, Quick Connect, keyboard sign-in)
  */
 const mgu = require('./kit/mgu');
 const G = require('./kit/gauges');
 const { withAlpha } = require('./kit/canvas');
-const { cardSheet } = require('./kit/sheet');
+const { cardSheet, TOP } = require('./kit/sheet');
 const qr = require('./kit/qr');
 const parkedMod = require('./kit/parked');
 
@@ -25,17 +25,23 @@ const { SetupServer } = require('./setup_server');
 const { MordfinPlayer, VIDEO_SLOT_ID } = require('./player');
 const { keyboardSheet } = require('./keyboard');
 
-const PAGES = ['Home', 'Library', 'Search', 'Player', 'Connect'];
+const PAGES = ['Home', 'Library', 'Search', 'Player'];
 
-// Liquid Glass palette
-const JF_CYAN = '#1fc8ff';
-const JF_BLUE = '#0a84ff';
-const JF_PURPLE = '#bf5af2';
-const GREEN = '#30d158';
-const AMBER = '#ff9f0a';
-const RED = '#ff453a';
-const GLASS_TEXT = '#f5f8ff';
-const GLASS_DIM = '#9aa9c4';
+// Sleek flat OLED-dark palette (zero 3D bubble gradients, zero glossy highlights)
+const BG = '#090b0f';
+const SURFACE = '#11141c';
+const SURFACE_2 = '#171b25';
+const SURFACE_BTN = '#1e2433';
+const BORDER = withAlpha('#ffffff', 0.08);
+const BORDER_STRONG = withAlpha('#ffffff', 0.14);
+
+const ACCENT = '#0ea5e9';
+const ACCENT_PURPLE = '#a855f7';
+const GREEN = '#22c55e';
+const AMBER = '#f59e0b';
+const RED = '#ef4444';
+const TEXT = '#f5f7fa';
+const DIM = '#8b95a8';
 
 function clipText(cv, str, size, maxW, opts) {
     const s = String(str == null ? '' : str);
@@ -93,10 +99,10 @@ function itemBadge(it) {
 }
 
 function itemAccent(it) {
-    if (!it) return '#1c3e68';
-    if (it.Type === 'Audio' || it.Type === 'MusicAlbum') return '#1c7c5c';
-    if (it.Type === 'Series' || it.Type === 'Season' || it.Type === 'Episode') return '#63338e';
-    return '#155492';
+    if (!it) return ACCENT;
+    if (it.Type === 'Audio' || it.Type === 'MusicAlbum') return GREEN;
+    if (it.Type === 'Series' || it.Type === 'Season' || it.Type === 'Episode') return ACCENT_PURPLE;
+    return ACCENT;
 }
 
 function expectedAspect(it, info) {
@@ -120,94 +126,49 @@ function progressFrac(it, cfg) {
     return pos > 10 ? G.clamp(pos / dur, 0, 1) : 0;
 }
 
-/* ---------------- iOS Liquid Glass Drawing Primitives ---------------- */
+/* ---------------- Sleek Flat Modern UI Primitives ---------------- */
 
-function drawGlassBackdrop(cv, h, tint) {
-    const H = Math.max(520, h || 520);
-    // Deep obsidian-to-midnight ambient backdrop
-    cv.gradientRect(0, 0, 1600, H, [
-        [0, '#04070f'],
-        [0.45, '#091224'],
-        [1, '#040710'],
-    ]);
-    // Soft ambient translucent liquid light washes
-    cv.card(-80, -40, 820, 320, 160, [
-        [0, withAlpha(tint || JF_CYAN, 0.14)],
-        [0.6, withAlpha(tint || JF_BLUE, 0.05)],
-        [1, withAlpha('#000000', 0)],
-    ]);
-    cv.card(940, H - 280, 740, 340, 170, [
-        [0, withAlpha(JF_PURPLE, 0.12)],
-        [0.6, withAlpha(JF_BLUE, 0.04)],
-        [1, withAlpha('#000000', 0)],
-    ]);
-}
-
-function glassPanel(cv, x, y, w, h, title, r) {
-    const rad = r != null ? r : 22;
-    // Soft outer depth shadow
-    cv.roundRect(x, y + 5, w, h, rad, withAlpha('#000000', 0.42));
-    // Frosted translucent liquid-glass body
-    cv.card(x, y, w, h, rad, [
-        [0, withAlpha('#ffffff', 0.115)],
-        [0.09, withAlpha('#e8f2ff', 0.065)],
-        [0.55, withAlpha('#0f1a30', 0.72)],
-        [1, withAlpha('#070d1b', 0.84)],
-    ]);
-    // Top specular glass sheen
-    cv.roundRect(x + rad, y + 1, Math.max(10, w - rad * 2), 2, 1, withAlpha('#ffffff', 0.34));
-    // Luminous hairline rim
-    cv.strokeRoundRect(x, y, w, h, rad, 1.25, withAlpha('#ffffff', 0.21));
+function surfacePanel(cv, x, y, w, h, title, r) {
+    const rad = r != null ? r : 12;
+    cv.roundRect(x, y, w, h, rad, SURFACE);
+    cv.strokeRoundRect(x, y, w, h, rad, 1, BORDER);
     if (title) {
-        cv.text(title, x + 24, y + 34, 22, GLASS_TEXT, { font: 'bold' });
+        cv.text(title, x + 22, y + 32, 20, TEXT, { font: 'bold' });
     }
 }
 
-function glassCard(cv, x, y, w, h, r, tint) {
-    const rad = r != null ? r : 18;
-    const topTint = tint ? withAlpha(tint, 0.26) : withAlpha('#ffffff', 0.12);
-    const midTint = tint ? withAlpha(tint, 0.10) : withAlpha('#ffffff', 0.05);
-    cv.roundRect(x, y + 3, w, h, rad, withAlpha('#000000', 0.32));
-    cv.card(x, y, w, h, rad, [
-        [0, topTint],
-        [0.22, midTint],
-        [1, withAlpha('#080f1e', 0.76)],
-    ]);
-    cv.roundRect(x + rad, y + 1, Math.max(8, w - rad * 2), 1.5, 1, withAlpha('#ffffff', 0.30));
-    cv.strokeRoundRect(x, y, w, h, rad, 1.15, tint ? withAlpha(tint, 0.45) : withAlpha('#ffffff', 0.20));
+function surfaceCard(cv, x, y, w, h, r, accent) {
+    const rad = r != null ? r : 10;
+    cv.roundRect(x, y, w, h, rad, accent ? withAlpha(accent, 0.11) : SURFACE_2);
+    cv.strokeRoundRect(x, y, w, h, rad, 1, accent ? withAlpha(accent, 0.42) : BORDER);
 }
 
-function glassButton(cv, x, y, w, h, label, onClick, opts) {
+function uiButton(cv, x, y, w, h, label, onClick, opts) {
     opts = opts || {};
-    const r = Math.min(Math.floor(h / 2), 22);
-    const col = opts.color || JF_CYAN;
+    const r = opts.r != null ? opts.r : 8;
     const dim = !!opts.busy;
+    const focused = !!opts.focused;
+    let textCol = TEXT;
+
     if (opts.primary) {
-        cv.roundRect(x, y + 2, w, h, r, withAlpha('#000000', 0.35));
-        cv.card(x, y, w, h, r, [
-            [0, withAlpha(col, dim ? 0.45 : 0.92)],
-            [0.5, withAlpha(JF_BLUE, dim ? 0.35 : 0.80)],
-            [1, withAlpha('#005ea8', dim ? 0.35 : 0.86)],
-        ]);
-        cv.roundRect(x + r, y + 1.5, Math.max(6, w - r * 2), 2, 1, withAlpha('#ffffff', 0.62));
-        cv.strokeRoundRect(x, y, w, h, r, 1.3, withAlpha('#ffffff', 0.55));
+        // High-contrast crisp solid white CTA with dark text (modern Apple TV / Spotify / Linear style)
+        const fill = dim ? withAlpha('#ffffff', 0.35) : '#f5f7fa';
+        cv.roundRect(x, y, w, h, r, fill);
+        if (focused) cv.strokeRoundRect(x, y, w, h, r, 2, ACCENT);
+        textCol = '#090b0f';
     } else if (opts.color) {
-        cv.card(x, y, w, h, r, [
-            [0, withAlpha(col, dim ? 0.12 : 0.30)],
-            [1, withAlpha(col, dim ? 0.06 : 0.13)],
-        ]);
-        cv.roundRect(x + r, y + 1, Math.max(6, w - r * 2), 1.5, 1, withAlpha('#ffffff', 0.32));
-        cv.strokeRoundRect(x, y, w, h, r, 1.2, withAlpha(col, dim ? 0.32 : 0.72));
+        const col = opts.color;
+        cv.roundRect(x, y, w, h, r, withAlpha(col, dim ? 0.08 : (focused ? 0.28 : 0.15)));
+        cv.strokeRoundRect(x, y, w, h, r, focused ? 2 : 1, withAlpha(col, dim ? 0.22 : (focused ? 0.9 : 0.40)));
+        textCol = dim ? withAlpha(col, 0.5) : col;
     } else {
-        cv.card(x, y, w, h, r, [
-            [0, withAlpha('#ffffff', dim ? 0.07 : 0.16)],
-            [1, withAlpha('#ffffff', dim ? 0.03 : 0.06)],
-        ]);
-        cv.roundRect(x + r, y + 1, Math.max(6, w - r * 2), 1.5, 1, withAlpha('#ffffff', 0.32));
-        cv.strokeRoundRect(x, y, w, h, r, 1.15, withAlpha('#ffffff', 0.25));
+        cv.roundRect(x, y, w, h, r, focused ? '#2a3346' : SURFACE_BTN);
+        cv.strokeRoundRect(x, y, w, h, r, focused ? 2 : 1, focused ? '#ffffff' : BORDER_STRONG);
+        textCol = dim ? withAlpha(TEXT, 0.45) : TEXT;
     }
-    const fontSize = h >= 44 ? 19 : 17;
-    cv.text(clipText(cv, label, fontSize, w - 18, { font: 'bold' }), x + w / 2, y + h / 2 + Math.round(fontSize * 0.34), fontSize, dim ? withAlpha('#ffffff', 0.55) : '#ffffff', { align: 'center', font: 'bold' });
+
+    const fontSize = h >= 44 ? 18 : 16;
+    cv.text(clipText(cv, label, fontSize, w - 16, { font: 'bold' }), x + w / 2, y + h / 2 + Math.round(fontSize * 0.34), fontSize, textCol, { align: 'center', font: 'bold' });
     if (cv.own && onClick && !dim) {
         cv.target(x, y, w, h, onClick, opts.key || ('btn:' + label), r);
     }
@@ -224,7 +185,7 @@ mgu.run({
         const player = new MordfinPlayer(ctx, cfg, jf);
         const parked = parkedMod.watch(ctx, log);
 
-        let page = 0; // 0 Home, 1 Library, 2 Search, 3 Player, 4 Connect
+        let page = 0; // 0 Home, 1 Library, 2 Search, 3 Player
         let ex = 0;
         let dirty = true;
         let loopHandle = null;
@@ -262,7 +223,7 @@ mgu.run({
             seekBarRect: null,
             scrubFrac: null,
 
-            // Connect / Auth state
+            // Connect / Auth state (lives in Settings -> Jellyfin Server & Account)
             manualUrl: cfg.data.serverUrl || '',
             manualUser: cfg.data.username || '',
             manualPass: '',
@@ -435,21 +396,21 @@ mgu.run({
             if (resSec > 15) {
                 actions.push({
                     label: 'Resume ' + fmtTime(resSec),
-                    color: JF_CYAN,
+                    color: ACCENT,
                     primary: true,
                     run: () => { startPlayItem(item, { queue, index: qIdx, resume: true }); return 'close'; },
                 });
             }
             actions.push({
                 label: resSec > 15 ? 'Start Over' : 'Play Now',
-                color: resSec > 15 ? null : JF_CYAN,
+                color: resSec > 15 ? null : ACCENT,
                 primary: resSec <= 15,
                 run: () => { startPlayItem(item, { queue, index: qIdx, startSec: 0 }); return 'close'; },
             });
             if (isVideo) {
                 actions.push({
                     label: 'Audio Only',
-                    color: JF_PURPLE,
+                    color: ACCENT_PURPLE,
                     run: () => { startPlayItem(item, { queue, index: qIdx, resume: resSec > 15, audioOnly: true }); return 'close'; },
                 });
             }
@@ -469,7 +430,7 @@ mgu.run({
                 title: item.Name,
                 heading: item.Name || 'Untitled',
                 subtitle: itemSubtitle(item),
-                color: JF_CYAN,
+                color: ACCENT,
                 rows: [
                     ['Type', itemBadge(item)],
                     ['Duration', dur],
@@ -573,6 +534,207 @@ mgu.run({
             kick();
         }
 
+        /* ---------------- Connect Sheet (Inside Settings & Signed-Out CTA) ---------------- */
+        function connectSheet() {
+            let childKb = null;
+            let focus = 0;
+            let controller = false;
+            let lastTargets = [];
+
+            const openFieldKb = (opts) => {
+                childKb = keyboardSheet(opts);
+                kick();
+                return null;
+            };
+
+            return {
+                title: 'Jellyfin Server',
+                draw(r, t) {
+                    if (childKb) {
+                        const sub = childKb.draw(r, t) || [];
+                        return sub.map((q) => Object.assign({}, q, {
+                            act: () => {
+                                const res = q.act && q.act();
+                                if (res === 'close') { childKb = null; kick(); }
+                                return null;
+                            },
+                        }));
+                    }
+
+                    const fullH = 468 + (r.extra || 0);
+                    const d = cfg.data;
+                    const signed = cfg.isAuthenticated();
+                    r.clear(BG);
+
+                    const targets = [];
+                    const addTarget = (x, y, w, h, act) => {
+                        const idx = targets.length;
+                        targets.push({ x, y, w, h, act });
+                        return controller && focus === idx;
+                    };
+
+                    // Left panel: Account & Manual Sign-In
+                    surfacePanel(r, 24, TOP, 920, fullH, 'Jellyfin Server & Account', 12);
+
+                    // Top-right Done button
+                    const doneOn = addTarget(796, TOP + 10, 130, 36, () => 'close');
+                    uiButton(r, 796, TOP + 10, 130, 36, 'Done', null, { focused: doneOn });
+
+                    const stCol = signed ? GREEN : AMBER;
+                    surfaceCard(r, 44, TOP + 56, 880, 66, 10, stCol);
+                    const stHead = signed ? ('Connected · ' + (d.username || 'User') + ' @ ' + (d.serverName || d.serverUrl))
+                        : 'Not Connected — Enter Server URL or Scan QR';
+                    r.text(clipText(r, stHead, 20, 840, { font: 'bold' }), 64, TOP + 85, 20, stCol, { font: 'bold' });
+                    const subLine = state.authMsg || (signed ? d.serverUrl : 'Scan QR on the right with your phone, use Quick Connect, or type below');
+                    r.text(clipText(r, subLine, 15, 840), 64, TOP + 110, 15, DIM);
+
+                    const fields = [
+                        { label: 'Server URL', val: state.manualUrl || '(tap to enter https://...)', mode: 'url', mask: false, get: () => state.manualUrl, set: (v) => { state.manualUrl = v; } },
+                        { label: 'Username', val: state.manualUser || '(tap to enter)', mode: 'text', mask: false, get: () => state.manualUser, set: (v) => { state.manualUser = v; } },
+                        { label: 'Password', val: state.manualPass ? state.manualPass.replace(/./g, '*') : '(optional / tap to enter)', mode: 'text', mask: true, get: () => state.manualPass, set: (v) => { state.manualPass = v; } },
+                    ];
+                    fields.forEach((f, i) => {
+                        const fy = TOP + 136 + i * 54;
+                        const on = addTarget(44, fy, 880, 44, () => openFieldKb({
+                            title: f.label,
+                            mode: f.mode,
+                            mask: f.mask,
+                            initial: f.get(),
+                            onDone: (val) => { f.set(val); kick(); },
+                        }));
+                        surfaceCard(r, 44, fy, 880, 44, 8, on ? ACCENT : null);
+                        r.text(f.label, 62, fy + 28, 17, DIM, { font: 'bold' });
+                        r.text(clipText(r, f.val, 18, 640), 216, fy + 28, 18, TEXT, { literal: true });
+                    });
+
+                    // Action buttons
+                    const ay = TOP + 308;
+                    const signInOn = addTarget(44, ay, 200, 42, () => { manualSignIn(); return null; });
+                    uiButton(r, 44, ay, 200, 42, 'Sign In', null, { primary: true, busy: state.authBusy, focused: signInOn });
+
+                    const qcOn = addTarget(258, ay, 214, 42, () => { startQuickConnect(); return null; });
+                    uiButton(r, 258, ay, 214, 42, 'Quick Connect', null, { color: ACCENT_PURPLE, busy: state.authBusy, focused: qcOn });
+
+                    if (signed) {
+                        const outOn = addTarget(486, ay, 166, 42, () => {
+                            player.stop();
+                            cfg.signOut();
+                            art.clear();
+                            state.authMsg = 'Signed out';
+                            loadHome();
+                            return null;
+                        });
+                        uiButton(r, 486, ay, 166, 42, 'Sign Out', null, { color: RED, focused: outOn });
+                    }
+
+                    // Diagnostics footer
+                    const dy = TOP + fullH - 76;
+                    r.fillRect(44, dy - 10, 880, 1, BORDER);
+                    const up = uplink.summary();
+                    r.text(clipText(r, up.label, 16, 880, { font: 'bold' }), 44, dy + 14, 16, up.online ? GREEN : RED, { font: 'bold' });
+                    const tools = player.tools;
+                    const decTxt = tools.ffmpeg ? 'Decoder: FFmpeg + WASM' : 'Decoder: WASM H.264';
+                    const audTxt = 'Audio: ' + (tools.bmwAudio ? 'BMW 320k' : tools.ffmpegPulse ? 'Pulse' : tools.pacat ? 'pacat' : tools.ffmpegAlsa ? 'ALSA' : tools.aplay ? 'aplay' : 'PC preview');
+                    const gpuVid = ctx.display && ctx.display.hasVideo && ctx.display.hasVideo() ? 'GPU Video: READY' : 'GPU Video: STANDBY';
+                    r.text(decTxt + '   ·   ' + audTxt + '   ·   ' + gpuVid, 44, dy + 38, 15, (tools.bmwAudio || tools.ffmpeg) ? GREEN : ACCENT, { font: 'bold' });
+                    r.text('Config: ' + clipText(r, cfg.file, 14, 880), 44, dy + 60, 14, DIM);
+
+                    // Right panel: Phone QR Web Setup & Quick Connect
+                    surfacePanel(r, 962, TOP, 614, fullH, 'Phone Setup & Quick Connect', 12);
+
+                    if (state.qcCode) {
+                        surfaceCard(r, 984, TOP + 56, 570, 150, 10, ACCENT_PURPLE);
+                        r.text('JELLYFIN QUICK CONNECT CODE', 1269, TOP + 88, 16, ACCENT_PURPLE, { align: 'center', font: 'bold' });
+                        r.text(state.qcCode.split('').join(' '), 1269, TOP + 150, 52, TEXT, { align: 'center', font: 'num' });
+                        r.text('Approve this code in Jellyfin -> Settings -> Quick Connect', 1269, TOP + 186, 15, DIM, { align: 'center' });
+                        const canOn = addTarget(1169, TOP + 220, 200, 40, () => { stopQuickConnect(); kick(); return null; });
+                        uiButton(r, 1169, TOP + 220, 200, 40, 'Cancel Code', null, { color: RED, focused: canOn });
+                    } else if (state.qrMatrix && setupServer.running) {
+                        const qm = state.qrMatrix;
+                        const box = 192, pad = 12, cell = (box - 2 * pad) / qm.size;
+                        const qx = 984, qy = TOP + 56;
+                        r.roundRect(qx, qy, box, box, 10, '#ffffff');
+                        for (let my = 0; my < qm.size; my++) {
+                            for (let mx = 0; mx < qm.size; mx++) {
+                                if (qm.get(mx, my)) {
+                                    r.fillRect(qx + pad + mx * cell, qy + pad + my * cell, Math.ceil(cell), Math.ceil(cell), '#000000');
+                                }
+                            }
+                        }
+                        const tx = qx + box + 22;
+                        r.text('Scan with Phone', tx, qy + 28, 22, TEXT, { font: 'bold' });
+                        r.text('Connect phone to car Wi-Fi', tx, qy + 58, 16, DIM);
+                        r.text('or same LAN, then open:', tx, qy + 82, 16, DIM);
+                        r.text(clipText(r, state.qrUrl, 17, 340, { font: 'bold' }), tx, qy + 116, 17, ACCENT, { font: 'bold' });
+                        r.text('Enter Jellyfin URL & login', tx, qy + 150, 15, DIM);
+                        r.text('in your phone browser.', tx, qy + 174, 15, DIM);
+                    } else {
+                        r.text(setupServer.error ? ('Setup server error: ' + setupServer.error) : 'Phone setup server disabled in Settings', 1269, TOP + 154, 17, AMBER, { align: 'center' });
+                    }
+
+                    r.fillRect(984, TOP + 272, 570, 1, BORDER);
+                    const svY = TOP + 300;
+                    r.text('Saved Servers', 984, svY, 17, DIM, { font: 'bold' });
+                    const saved = cfg.data.savedServers.slice(0, 3);
+                    if (!saved.length) {
+                        r.text('No saved servers yet', 984, svY + 32, 15, DIM);
+                    } else {
+                        saved.forEach((sv, idx) => {
+                            const ry = svY + 14 + idx * 42;
+                            if (ry + 36 > TOP + fullH - 8) return;
+                            const on = addTarget(984, ry, 570, 36, () => { state.manualUrl = sv.url; kick(); return null; });
+                            surfaceCard(r, 984, ry, 570, 36, 8, on ? ACCENT : null);
+                            r.text(clipText(r, (sv.name || sv.url) + '  (' + sv.url + ')', 15, 534), 1002, ry + 23, 15, TEXT);
+                        });
+                    }
+
+                    lastTargets = targets;
+                    if (focus >= targets.length) focus = Math.max(0, targets.length - 1);
+                    return targets;
+                },
+                move(d) {
+                    if (childKb) { childKb.move(d); return; }
+                    controller = true;
+                    const n = Math.max(1, lastTargets.length);
+                    focus = (focus + d + n * 10) % n;
+                },
+                press() {
+                    if (childKb) {
+                        const res = childKb.press();
+                        if (res === 'close') { childKb = null; kick(); }
+                        return null;
+                    }
+                    controller = true;
+                    const t0 = lastTargets[focus];
+                    return t0 && t0.act ? t0.act() : null;
+                },
+                back() {
+                    if (childKb) { childKb = null; kick(); return null; }
+                    return 'close';
+                },
+                top() {
+                    if (childKb) return childKb.top ? childKb.top() : false;
+                    return focus === 0;
+                },
+            };
+        }
+
+        function openConnectSheet() {
+            state.fullscreen = false;
+            ctx.sheet(connectSheet());
+            kick();
+        }
+
+        // Put Jellyfin Server & Account right at the very top of Settings!
+        ctx.settingsRow({
+            first: true,
+            label: 'Jellyfin Server & Account',
+            value: () => cfg.isAuthenticated()
+                ? ((cfg.data.username || 'Signed in') + ' · ' + (cfg.data.serverName || cfg.data.serverUrl))
+                : 'Not connected — Tap to sign in',
+            open: () => connectSheet(),
+        });
+
         /* ---------------- Wire Kit Events & Buttons ---------------- */
         ctx.onTab((i) => {
             page = i;
@@ -601,7 +763,7 @@ mgu.run({
         ctx.onScroll((dy) => {
             if (page === 1) {
                 const items = currentLibItems();
-                const max = Math.max(0, Math.ceil(items.length / 2) * 118 - (360 + ex));
+                const max = Math.max(0, Math.ceil(items.length / 2) * 116 - (360 + ex));
                 const next = G.clamp(state.libScroll + dy, 0, max);
                 if (next === state.libScroll) return false;
                 state.libScroll = next;
@@ -667,13 +829,11 @@ mgu.run({
             if (name === 'MAIN' && on) kick();
         });
 
-        // Initial load (jump to Connect if not yet signed in)
-        if (!cfg.isAuthenticated()) page = 4;
         loadHome();
 
         /* ---------------- Aspect-Accurate Artwork (Zero Squishing!) ---------------- */
         function drawPoster(cv, item, x, y, w, h, r, fitMode) {
-            const rad = r != null ? r : 12;
+            const rad = r != null ? r : 8;
             const info = art.getInfo(item, 'Primary', 360, 360);
             if (info) {
                 const ia = info.w / Math.max(1, info.h);
@@ -687,234 +847,219 @@ mgu.run({
                 }
                 const bx = x + (w - bw) / 2;
                 const by = y + (h - bh) / 2;
-                cv.roundRect(x, y, w, h, rad, '#070b14');
+                cv.roundRect(x, y, w, h, rad, '#0c0f16');
                 cv.clip(x, y, w, h);
                 cv.picture(info.id, bx, by, bw, bh, 0);
                 cv.noclip();
-                cv.strokeRoundRect(x, y, w, h, rad, 1.25, withAlpha('#ffffff', 0.28));
+                cv.strokeRoundRect(x, y, w, h, rad, 1, withAlpha('#ffffff', 0.12));
                 return;
             }
-            // Frosted fallback tile while artwork loads
+            // Minimal flat monogram tile while artwork loads
             const base = itemAccent(item);
-            cv.card(x, y, w, h, rad, [[0, withAlpha(base, 0.72)], [1, '#080d18']]);
-            cv.strokeRoundRect(x, y, w, h, rad, 1.2, withAlpha('#ffffff', 0.22));
+            cv.roundRect(x, y, w, h, rad, withAlpha(base, 0.18));
+            cv.strokeRoundRect(x, y, w, h, rad, 1, withAlpha(base, 0.32));
             const initials = String((item && item.Name) || 'MF').split(/\s+/).slice(0, 2).map((w0) => w0.charAt(0)).join('').toUpperCase();
-            cv.text(initials, x + w / 2, y + h * 0.58, Math.min(36, Math.round(Math.min(w, h) * 0.34)), withAlpha('#ffffff', 0.85), { align: 'center', font: 'bold' });
+            cv.text(initials, x + w / 2, y + h * 0.58, Math.min(32, Math.round(Math.min(w, h) * 0.34)), withAlpha('#ffffff', 0.8), { align: 'center', font: 'bold' });
         }
 
         function drawMiniPlayerBar(cv, y) {
             const p = player.snapshot();
             if (!p.item || p.state === 'idle') return;
             const h = 56;
-            const r = 20;
-            cv.roundRect(24, y + 3, 1552, h, r, withAlpha('#000000', 0.42));
-            cv.card(24, y, 1552, h, r, [
-                [0, withAlpha('#ffffff', 0.14)],
-                [0.25, withAlpha('#11203a', 0.86)],
-                [1, withAlpha('#081020', 0.94)],
-            ]);
-            cv.roundRect(44, y + 1, 1512, 1.5, 1, withAlpha('#ffffff', 0.36));
-            cv.strokeRoundRect(24, y, 1552, h, r, 1.25, withAlpha(JF_CYAN, 0.55));
+            const r = 10;
+            cv.roundRect(24, y, 1552, h, r, SURFACE);
+            cv.strokeRoundRect(24, y, 1552, h, r, 1, BORDER_STRONG);
 
-            // Mini artwork thumbnail (aspect-matched)
-            drawPoster(cv, p.item, 36, y + 7, 42, 42, 10, 'cover');
+            drawPoster(cv, p.item, 34, y + 7, 42, 42, 6, 'cover');
 
-            const dotCol = p.state === 'playing' ? GREEN : p.state === 'paused' ? AMBER : JF_CYAN;
-            cv.circle(94, y + 25, 5, dotCol);
-            const title = clipText(cv, p.item.Name + '  ·  ' + itemSubtitle(p.item), 20, 910, { font: 'bold' });
-            cv.text(title, 108, y + 31, 20, GLASS_TEXT, { font: 'bold' });
-            cv.text(fmtTime(p.positionSec) + ' / ' + fmtTime(p.durationSec), 1152, y + 31, 19, GLASS_DIM, { align: 'right', font: 'num' });
+            const dotCol = p.state === 'playing' ? GREEN : p.state === 'paused' ? AMBER : ACCENT;
+            cv.circle(92, y + 24, 4.5, dotCol);
+            const title = clipText(cv, p.item.Name + '  ·  ' + itemSubtitle(p.item), 19, 910, { font: 'bold' });
+            cv.text(title, 106, y + 30, 19, TEXT, { font: 'bold' });
+            cv.text(fmtTime(p.positionSec) + ' / ' + fmtTime(p.durationSec), 1154, y + 30, 18, DIM, { align: 'right', font: 'num' });
 
-            // Sleek progress bar inside bottom edge
+            // Ultra-clean 3px flat progress hairline
             const frac = p.durationSec > 0 ? G.clamp(p.positionSec / p.durationSec, 0, 1) : 0;
-            cv.roundRect(90, y + h - 8, 1062, 4, 2, withAlpha('#ffffff', 0.15));
-            if (frac > 0) cv.roundRect(90, y + h - 8, Math.max(8, 1062 * frac), 4, 2, JF_CYAN);
+            cv.roundRect(88, y + h - 8, 1066, 3, 1.5, withAlpha('#ffffff', 0.12));
+            if (frac > 0) cv.roundRect(88, y + h - 8, Math.max(6, 1066 * frac), 3, 1.5, ACCENT);
 
             if (cv.own) {
-                glassButton(cv, 1172, y + 10, 128, 36, p.state === 'playing' ? 'Pause' : 'Play', () => player.togglePause(), { key: 'miniPlay', primary: p.state === 'playing', color: JF_CYAN });
-                glassButton(cv, 1310, y + 10, 124, 36, 'Open', () => { page = 3; state.osdVisible = true; state.osdAt = Date.now(); kick(); }, { key: 'miniOpen' });
-                glassButton(cv, 1444, y + 10, 118, 36, 'Stop', () => player.stop(), { key: 'miniStop', color: RED });
+                uiButton(cv, 1172, y + 10, 126, 36, p.state === 'playing' ? 'Pause' : 'Play', () => player.togglePause(), { key: 'miniPlay', primary: p.state === 'playing' });
+                uiButton(cv, 1308, y + 10, 122, 36, 'Open', () => { page = 3; state.osdVisible = true; state.osdAt = Date.now(); kick(); }, { key: 'miniOpen' });
+                uiButton(cv, 1440, y + 10, 120, 36, 'Stop', () => player.stop(), { key: 'miniStop', color: RED });
             }
             if (cv.own) {
                 cv.target(24, y, 1136, h, () => { page = 3; state.osdVisible = true; state.osdAt = Date.now(); kick(); }, 'miniBarTap', r);
             }
         }
 
-        /* ---------------- Tab 0: Home (iOS Liquid Glass) ---------------- */
+        /* ---------------- Tab 0: Home ---------------- */
         function drawHome(cv) {
             const hasMini = !!(player.item && player.state !== 'idle');
             const bottomPad = hasMini ? 66 : 0;
             const mainH = 468 + ex - bottomPad;
 
-            // Left column: Continue Watching & Next Up (w = 1032)
-            glassPanel(cv, 24, 44, 1032, mainH, 'Continue Watching & Next Up', 22);
+            // Left column: Continue Watching & Next Up
+            surfacePanel(cv, 24, 44, 1032, mainH, 'Continue Watching & Next Up', 12);
             if (state.loading) {
-                cv.text('Loading your Jellyfin library...', 540, 250, 24, JF_CYAN, { align: 'center', font: 'bold' });
+                cv.text('Loading your Jellyfin library...', 540, 250, 22, DIM, { align: 'center', font: 'bold' });
             } else if (!cfg.isAuthenticated()) {
-                cv.text('Connect Your Jellyfin Server', 540, 210, 30, GLASS_TEXT, { align: 'center', font: 'bold' });
-                cv.text('Sign in with Phone QR, Quick Connect, or username & password', 540, 248, 20, GLASS_DIM, { align: 'center' });
+                cv.text('Connect Your Jellyfin Server', 540, 206, 28, TEXT, { align: 'center', font: 'bold' });
+                cv.text('Sign in with Phone QR, Quick Connect, or username & password', 540, 242, 19, DIM, { align: 'center' });
                 if (cv.own) {
-                    glassButton(cv, 420, 278, 240, 48, 'Connect Server', () => { page = 4; kick(); }, { key: 'homeConnect', primary: true, color: JF_CYAN });
+                    uiButton(cv, 420, 274, 240, 46, 'Connect Server', () => openConnectSheet(), { key: 'homeConnect', primary: true });
                 }
             } else if (state.error && !state.resume.length && !state.latest.length) {
-                cv.text(clipText(cv, state.error, 21, 940), 540, 224, 21, AMBER, { align: 'center' });
+                cv.text(clipText(cv, state.error, 20, 940), 540, 224, 20, AMBER, { align: 'center' });
                 if (cv.own) {
-                    glassButton(cv, 420, 266, 240, 46, 'Open Connect', () => { page = 4; kick(); }, { key: 'homeConnect', primary: true, color: JF_CYAN });
+                    uiButton(cv, 420, 266, 240, 44, 'Server Settings', () => openConnectSheet(), { key: 'homeConnect', primary: true });
                 }
             } else {
                 const upItems = state.resume.concat(state.nextUp.filter((n) => !state.resume.some((r) => r.Id === n.Id))).slice(0, 4);
                 const hero = upItems[0] || state.latest[0];
                 if (hero) {
-                    // Featured Liquid Glass Hero Card with aspect-matched artwork!
-                    const hx = 44, hy = 94, hw = 992, hh = 172;
-                    glassCard(cv, hx, hy, hw, hh, 20, itemAccent(hero));
+                    const hx = 44, hy = 92, hw = 992, hh = 172;
+                    surfaceCard(cv, hx, hy, hw, hh, 10);
 
                     const heroInfo = art.getInfo(hero, 'Primary', 360, 360);
                     const heroAsp = expectedAspect(hero, heroInfo);
                     let pw, ph;
                     if (heroAsp >= 1.25) {
-                        // Landscape 16:9 TV episode thumbnail -> wide frame, zero squish!
                         ph = 144;
                         pw = 256;
                     } else if (heroAsp >= 0.85) {
-                        // Square music cover
                         ph = 144;
                         pw = 144;
                     } else {
-                        // Portrait movie/series poster
                         ph = 148;
                         pw = 100;
                     }
-                    drawPoster(cv, hero, hx + 14, hy + Math.round((hh - ph) / 2), pw, ph, 14, 'cover');
+                    drawPoster(cv, hero, hx + 14, hy + Math.round((hh - ph) / 2), pw, ph, 8, 'cover');
 
-                    const tx = hx + pw + 34;
-                    const textMaxW = hw - pw - 248;
-                    cv.text(clipText(cv, hero.Name, 29, textMaxW, { font: 'bold' }), tx, hy + 46, 29, GLASS_TEXT, { font: 'bold' });
-                    cv.text(clipText(cv, itemSubtitle(hero), 19, textMaxW), tx, hy + 76, 19, JF_CYAN);
+                    const tx = hx + pw + 32;
+                    const textMaxW = hw - pw - 246;
+                    cv.text(clipText(cv, hero.Name, 28, textMaxW, { font: 'bold' }), tx, hy + 46, 28, TEXT, { font: 'bold' });
+                    cv.text(clipText(cv, itemSubtitle(hero), 18, textMaxW), tx, hy + 75, 18, ACCENT);
                     if (hero.Overview) {
-                        cv.text(clipText(cv, hero.Overview, 17, textMaxW), tx, hy + 106, 17, GLASS_DIM);
+                        cv.text(clipText(cv, hero.Overview, 16, textMaxW), tx, hy + 104, 16, DIM);
                     }
                     const pf = progressFrac(hero, cfg);
                     if (pf > 0) {
                         const pbW = Math.min(360, textMaxW - 110);
-                        cv.roundRect(tx, hy + 128, pbW, 7, 3.5, withAlpha('#ffffff', 0.16));
-                        cv.roundRect(tx, hy + 128, Math.max(8, pbW * pf), 7, 3.5, JF_CYAN);
-                        cv.text(Math.round(pf * 100) + '% watched', tx + pbW + 14, hy + 137, 15, GLASS_DIM);
+                        cv.roundRect(tx, hy + 130, pbW, 5, 2.5, withAlpha('#ffffff', 0.14));
+                        cv.roundRect(tx, hy + 130, Math.max(6, pbW * pf), 5, 2.5, ACCENT);
+                        cv.text(Math.round(pf * 100) + '% watched', tx + pbW + 14, hy + 137, 14, DIM);
                     }
                     if (cv.own) {
-                        glassButton(cv, hx + hw - 196, hy + 30, 176, 46, pf > 0 ? 'Resume' : 'Play Now', () => {
+                        uiButton(cv, hx + hw - 194, hy + 32, 174, 44, pf > 0 ? 'Resume' : 'Play Now', () => {
                             startPlayItem(hero, { queue: upItems, index: 0, resume: pf > 0 });
-                        }, { key: 'heroPlay', primary: true, color: JF_CYAN });
-                        glassButton(cv, hx + hw - 196, hy + 90, 176, 44, 'Details', () => {
+                        }, { key: 'heroPlay', primary: true });
+                        uiButton(cv, hx + hw - 194, hy + 90, 174, 42, 'Details', () => {
                             openItemDetail(hero, upItems);
                         }, { key: 'heroDetails' });
                     }
                 }
 
-                // Bottom row: 3 Liquid Glass Cards with aspect-matched thumbnails (zero squishing!)
+                // Bottom row: 3 sleek flat cards with aspect-matched artwork
                 const strip = (upItems.length > 1 ? upItems.slice(1) : []).concat(state.latest)
                     .filter((x, i, a) => x && (!hero || x.Id !== hero.Id) && a.findIndex((y) => y && y.Id === x.Id) === i)
                     .slice(0, 3);
-                const cw = 318, cy = 280, ch = Math.max(152, 44 + mainH - cy - 16);
+                const cw = 318, cy = 278, ch = Math.max(152, 44 + mainH - cy - 16);
                 strip.forEach((it, idx) => {
                     const cx = 44 + idx * (cw + 19);
-                    glassCard(cv, cx, cy, cw, ch, 18);
+                    surfaceCard(cv, cx, cy, cw, ch, 10);
 
                     const info = art.getInfo(it, 'Primary', 360, 360);
                     const asp = expectedAspect(it, info);
                     const p2 = progressFrac(it, cfg);
 
                     if (asp >= 1.2) {
-                        // Apple TV style top widescreen thumbnail (zero squishing!)
                         const th = Math.min(106, Math.max(76, ch - 76));
                         const tw = cw - 20;
-                        drawPoster(cv, it, cx + 10, cy + 10, tw, th, 12, 'cover');
-                        // Subtle progress pill right on bottom of thumbnail
+                        drawPoster(cv, it, cx + 10, cy + 10, tw, th, 7, 'cover');
                         if (p2 > 0) {
-                            cv.roundRect(cx + 18, cy + 10 + th - 10, tw - 16, 5, 2.5, withAlpha('#000000', 0.55));
-                            cv.roundRect(cx + 18, cy + 10 + th - 10, Math.max(8, (tw - 16) * p2), 5, 2.5, JF_CYAN);
+                            cv.roundRect(cx + 16, cy + 10 + th - 9, tw - 12, 4, 2, withAlpha('#000000', 0.6));
+                            cv.roundRect(cx + 16, cy + 10 + th - 9, Math.max(6, (tw - 12) * p2), 4, 2, ACCENT);
                         }
                         const ty = cy + 10 + th + 24;
-                        cv.text(clipText(cv, it.Name, 19, cw - 28, { font: 'bold' }), cx + 14, ty, 19, GLASS_TEXT, { font: 'bold' });
-                        cv.text(clipText(cv, itemSubtitle(it), 15, cw - 28), cx + 14, ty + 24, 15, GLASS_DIM);
+                        cv.text(clipText(cv, it.Name, 18, cw - 26, { font: 'bold' }), cx + 14, ty, 18, TEXT, { font: 'bold' });
+                        cv.text(clipText(cv, itemSubtitle(it), 15, cw - 26), cx + 14, ty + 23, 15, DIM);
                     } else {
-                        // Portrait/square side-by-side glass card
                         const ph = Math.min(126, ch - 24);
                         const pw = asp >= 0.85 ? ph : Math.round(ph * 0.68);
-                        drawPoster(cv, it, cx + 12, cy + Math.round((ch - ph) / 2), pw, ph, 12, 'cover');
-                        const tx = cx + pw + 24;
-                        const tw = cw - pw - 36;
-                        cv.text(clipText(cv, it.Name, 19, tw, { font: 'bold' }), tx, cy + 40, 19, GLASS_TEXT, { font: 'bold' });
-                        cv.text(clipText(cv, itemSubtitle(it), 15, tw), tx, cy + 68, 15, GLASS_DIM);
-                        cv.text(itemBadge(it), tx, cy + 96, 14, JF_CYAN, { font: 'bold' });
+                        drawPoster(cv, it, cx + 12, cy + Math.round((ch - ph) / 2), pw, ph, 7, 'cover');
+                        const tx = cx + pw + 22;
+                        const tw = cw - pw - 34;
+                        cv.text(clipText(cv, it.Name, 18, tw, { font: 'bold' }), tx, cy + 38, 18, TEXT, { font: 'bold' });
+                        cv.text(clipText(cv, itemSubtitle(it), 15, tw), tx, cy + 65, 15, DIM);
+                        cv.text(itemBadge(it), tx, cy + 92, 13, ACCENT, { font: 'bold' });
                         if (p2 > 0) {
-                            cv.roundRect(tx, cy + ch - 22, tw, 5, 2.5, withAlpha('#ffffff', 0.16));
-                            cv.roundRect(tx, cy + ch - 22, Math.max(8, tw * p2), 5, 2.5, JF_CYAN);
+                            cv.roundRect(tx, cy + ch - 20, tw, 4, 2, withAlpha('#ffffff', 0.14));
+                            cv.roundRect(tx, cy + ch - 20, Math.max(6, tw * p2), 4, 2, ACCENT);
                         }
                     }
 
                     if (cv.own) {
-                        cv.target(cx, cy, cw, ch, () => openItemDetail(it, strip), 'homeCard:' + it.Id, 18);
+                        cv.target(cx, cy, cw, ch, () => openItemDetail(it, strip), 'homeCard:' + it.Id, 10);
                     }
                 });
             }
 
-            // Right column: Frosted Libraries Dock (x = 1076, w = 500)
-            glassPanel(cv, 1076, 44, 500, mainH, 'Libraries', 22);
+            // Right column: Libraries Dock
+            surfacePanel(cv, 1076, 44, 500, mainH, 'Libraries', 12);
             if (cv.own && cfg.isAuthenticated()) {
-                glassButton(cv, 1456, 54, 102, 34, 'Refresh', () => loadHome(), { key: 'homeRefresh', busy: state.loading });
+                uiButton(cv, 1456, 54, 102, 34, 'Refresh', () => loadHome(), { key: 'homeRefresh', busy: state.loading });
             }
             const views = state.views.slice(0, 5);
             if (!views.length) {
-                cv.text(cfg.isAuthenticated() ? 'No libraries found' : 'Sign in to view libraries', 1326, 200, 19, GLASS_DIM, { align: 'center' });
+                cv.text(cfg.isAuthenticated() ? 'No libraries found' : 'Sign in to view libraries', 1326, 200, 18, DIM, { align: 'center' });
             } else {
-                const rowGap = Math.min(62, Math.floor((mainH - 130) / Math.max(1, views.length)));
-                const rowH = Math.min(52, rowGap - 10);
+                const rowGap = Math.min(60, Math.floor((mainH - 128) / Math.max(1, views.length)));
+                const rowH = Math.min(50, rowGap - 10);
                 views.forEach((v, i) => {
-                    const ry = 98 + i * rowGap;
+                    const ry = 94 + i * rowGap;
                     const ct = String(v.CollectionType || '').toLowerCase();
-                    const acc = ct === 'music' ? GREEN : ct === 'tvshows' ? JF_PURPLE : ct === 'movies' ? JF_CYAN : JF_BLUE;
-                    glassCard(cv, 1096, ry, 460, rowH, 16);
-                    // Glowing pill dot indicator
-                    cv.roundRect(1110, ry + Math.round((rowH - 22) / 2), 6, 22, 3, acc);
-                    cv.text(clipText(cv, v.Name, 21, 310, { font: 'bold' }), 1130, ry + Math.round(rowH / 2) + 7, 21, GLASS_TEXT, { font: 'bold' });
+                    const acc = ct === 'music' ? GREEN : ct === 'tvshows' ? ACCENT_PURPLE : ct === 'movies' ? ACCENT : '#64748b';
+                    surfaceCard(cv, 1096, ry, 460, rowH, 8);
+                    cv.roundRect(1108, ry + Math.round((rowH - 20) / 2), 4, 20, 2, acc);
+                    cv.text(clipText(cv, v.Name, 20, 310, { font: 'bold' }), 1126, ry + Math.round(rowH / 2) + 7, 20, TEXT, { font: 'bold' });
                     const kindLbl = ct === 'tvshows' ? 'SHOWS' : ct === 'movies' ? 'MOVIES' : ct === 'music' ? 'MUSIC' : String(v.CollectionType || 'FOLDER').toUpperCase();
-                    cv.text(kindLbl, 1538, ry + Math.round(rowH / 2) + 6, 14, acc, { align: 'right', font: 'bold' });
+                    cv.text(kindLbl, 1538, ry + Math.round(rowH / 2) + 5, 13, DIM, { align: 'right', font: 'bold' });
                     if (cv.own) {
                         cv.target(1096, ry, 460, rowH, () => {
                             state.libStack = [{ title: 'Libraries', kind: 'views', items: state.views }];
                             openLibraryNode(v);
-                        }, 'homeLib:' + v.Id, 16);
+                        }, 'homeLib:' + v.Id, 8);
                     }
                 });
             }
 
-            // Bottom status pill in Libraries dock
+            // Bottom status footer in Libraries dock
             const infoY = 44 + mainH - 54;
+            cv.fillRect(1096, infoY - 8, 460, 1, BORDER);
             const srvLbl = cfg.isAuthenticated() ? ((cfg.data.serverName || 'Jellyfin') + ' · ' + (cfg.data.username || '')) : 'Not connected';
-            cv.text(clipText(cv, srvLbl, 16, 460, { font: 'bold' }), 1098, infoY + 12, 16, cfg.isAuthenticated() ? GREEN : AMBER, { font: 'bold' });
+            cv.text(clipText(cv, srvLbl, 15, 460, { font: 'bold' }), 1098, infoY + 12, 15, cfg.isAuthenticated() ? GREEN : AMBER, { font: 'bold' });
             const drvTxt = parked.moving() ? ('Driving (' + Math.round(parked.speed() || 0) + ' km/h) · Audio mode') : 'Parked · Full video ready';
-            cv.text(drvTxt, 1098, infoY + 36, 15, parked.moving() ? AMBER : GLASS_DIM);
+            cv.text(drvTxt, 1098, infoY + 35, 14, parked.moving() ? AMBER : DIM);
 
             if (hasMini) drawMiniPlayerBar(cv, 44 + mainH + 10);
         }
 
-        /* ---------------- Tab 1: Library (iOS Liquid Glass) ---------------- */
+        /* ---------------- Tab 1: Library ---------------- */
         function drawLibrary(cv) {
             const hasMini = !!(player.item && player.state !== 'idle');
             const bottomPad = hasMini ? 66 : 0;
             const panelH = 468 + ex - bottomPad;
             const node = currentLibNode();
             const crumb = state.libStack.map((n) => n.title).join('  /  ') || 'Libraries';
-            glassPanel(cv, 24, 44, 1552, panelH, clipText(cv, crumb, 23, 860, { font: 'bold' }), 22);
+            surfacePanel(cv, 24, 44, 1552, panelH, clipText(cv, crumb, 21, 860, { font: 'bold' }), 12);
 
-            // Top right Liquid Glass toolbar
             if (cv.own) {
                 let bx = 1556;
                 const sorts = [['SortName', 'A-Z'], ['DateCreated', 'Newest'], ['CommunityRating', 'Rating']];
                 const curS = sorts.find((s) => s[0] === state.libSort) || sorts[0];
                 bx -= 136;
-                glassButton(cv, bx, 54, 136, 36, 'Sort: ' + curS[1], () => {
+                uiButton(cv, bx, 54, 136, 36, 'Sort: ' + curS[1], () => {
                     const nextIdx = (sorts.findIndex((s) => s[0] === state.libSort) + 1) % sorts.length;
                     state.libSort = sorts[nextIdx][0];
                     if (state.libStack.length > 1) {
@@ -926,30 +1071,30 @@ mgu.run({
                 const playAllEligible = (node.kind === 'MusicAlbum' || node.kind === 'Season' || node.kind === 'Playlist') && node.items && node.items.length;
                 if (playAllEligible) {
                     bx -= 142;
-                    glassButton(cv, bx, 54, 132, 36, 'Play All', () => {
+                    uiButton(cv, bx, 54, 132, 36, 'Play All', () => {
                         startPlayItem(node.items[0], { queue: node.items, index: 0, startSec: 0 });
-                    }, { key: 'libPlayAll', primary: true, color: JF_CYAN });
+                    }, { key: 'libPlayAll', primary: true });
                 }
 
                 if (state.libStack.length > 1) {
                     bx -= 118;
-                    glassButton(cv, bx, 54, 108, 36, '< Back', () => libGoBack(), { key: 'libBack' });
+                    uiButton(cv, bx, 54, 108, 36, '< Back', () => libGoBack(), { key: 'libBack' });
                 }
             }
 
             const items = node.items || [];
-            const listY = 102;
-            const listH = panelH - 68;
+            const listY = 100;
+            const listH = panelH - 66;
 
             if (!cfg.isAuthenticated()) {
-                cv.text('Connect to your Jellyfin server to browse your library', 800, listY + listH / 2 - 20, 22, GLASS_DIM, { align: 'center' });
-                if (cv.own) glassButton(cv, 690, listY + listH / 2 + 6, 220, 44, 'Open Connect', () => { page = 4; kick(); }, { key: 'libGoConn', primary: true, color: JF_CYAN });
+                cv.text('Connect to your Jellyfin server to browse your library', 800, listY + listH / 2 - 20, 21, DIM, { align: 'center' });
+                if (cv.own) uiButton(cv, 690, listY + listH / 2 + 6, 220, 44, 'Connect Server', () => openConnectSheet(), { key: 'libGoConn', primary: true });
             } else if (state.loading) {
-                cv.text('Loading items...', 800, listY + listH / 2, 24, JF_CYAN, { align: 'center', font: 'bold' });
+                cv.text('Loading items...', 800, listY + listH / 2, 22, DIM, { align: 'center', font: 'bold' });
             } else if (!items.length) {
-                cv.text('No items in this folder', 800, listY + listH / 2, 22, GLASS_DIM, { align: 'center' });
+                cv.text('No items in this folder', 800, listY + listH / 2, 21, DIM, { align: 'center' });
             } else {
-                const cols = 2, cw = 742, ch = 106, gapX = 22, gapY = 12;
+                const cols = 2, cw = 742, ch = 104, gapX = 22, gapY = 12;
                 const totalRows = Math.ceil(items.length / cols);
                 const totalH = totalRows * (ch + gapY) - gapY;
                 state.libScroll = G.clamp(state.libScroll, 0, Math.max(0, totalH - listH));
@@ -962,38 +1107,37 @@ mgu.run({
                     const y = listY + row * (ch + gapY) - state.libScroll;
                     if (y + ch < listY || y > listY + listH) return;
 
-                    glassCard(cv, x, y, cw, ch, 16);
+                    surfaceCard(cv, x, y, cw, ch, 10);
 
-                    // Aspect-accurate thumbnail slot (16:9 for Episodes, 1:1 for Music, 2:3 for Movies/Series)
                     const info = art.getInfo(it, 'Primary', 360, 360);
                     const asp = expectedAspect(it, info);
-                    const ph = 84;
-                    const pw = asp >= 1.25 ? 148 : asp >= 0.85 ? 84 : 60;
-                    drawPoster(cv, it, x + 11, y + 11, pw, ph, 11, 'cover');
+                    const ph = 82;
+                    const pw = asp >= 1.25 ? 146 : asp >= 0.85 ? 82 : 58;
+                    drawPoster(cv, it, x + 11, y + 11, pw, ph, 7, 'cover');
 
-                    const tx = x + pw + 26;
+                    const tx = x + pw + 24;
                     const playable = it.Type === 'Movie' || it.Type === 'Episode' || it.Type === 'Audio' || it.Type === 'Video';
-                    const textW = cw - pw - (playable ? 136 : 44);
+                    const textW = cw - pw - (playable ? 134 : 42);
                     const prefix = (it.Type === 'Audio' || it.Type === 'Episode') && it.IndexNumber != null ? (it.IndexNumber + '. ') : '';
-                    cv.text(clipText(cv, prefix + (it.Name || 'Untitled'), 21, textW, { font: 'bold' }), tx, y + 39, 21, GLASS_TEXT, { font: 'bold' });
-                    cv.text(clipText(cv, itemSubtitle(it), 16, textW), tx, y + 67, 16, GLASS_DIM);
+                    cv.text(clipText(cv, prefix + (it.Name || 'Untitled'), 20, textW, { font: 'bold' }), tx, y + 38, 20, TEXT, { font: 'bold' });
+                    cv.text(clipText(cv, itemSubtitle(it), 15, textW), tx, y + 65, 15, DIM);
 
                     const pf = progressFrac(it, cfg);
                     if (pf > 0) {
-                        cv.roundRect(tx, y + 83, Math.min(260, textW), 5, 2.5, withAlpha('#ffffff', 0.16));
-                        cv.roundRect(tx, y + 83, Math.max(8, Math.min(260, textW) * pf), 5, 2.5, JF_CYAN);
+                        cv.roundRect(tx, y + 81, Math.min(260, textW), 4, 2, withAlpha('#ffffff', 0.14));
+                        cv.roundRect(tx, y + 81, Math.max(6, Math.min(260, textW) * pf), 4, 2, ACCENT);
                     } else if (it.UserData && it.UserData.Played) {
-                        cv.text('WATCHED', tx, y + 90, 14, GREEN, { font: 'bold' });
+                        cv.text('WATCHED', tx, y + 88, 13, GREEN, { font: 'bold' });
                     }
 
                     if (cv.own) {
                         if (playable) {
-                            glassButton(cv, x + cw - 98, y + 32, 84, 42, 'Play', () => {
+                            uiButton(cv, x + cw - 96, y + 32, 82, 40, 'Play', () => {
                                 startPlayItem(it, { queue: items, index: idx, resume: pf > 0 });
-                            }, { key: 'play:' + it.Id, primary: true, color: JF_CYAN });
-                            cv.target(x, y, cw - 108, ch, () => openItemDetail(it, items), 'item:' + it.Id, 16);
+                            }, { key: 'play:' + it.Id, primary: true });
+                            cv.target(x, y, cw - 106, ch, () => openItemDetail(it, items), 'item:' + it.Id, 10);
                         } else {
-                            cv.target(x, y, cw, ch, () => openLibraryNode(it), 'dir:' + it.Id, 16);
+                            cv.target(x, y, cw, ch, () => openLibraryNode(it), 'dir:' + it.Id, 10);
                         }
                     }
                 });
@@ -1002,31 +1146,26 @@ mgu.run({
                 if (totalH > listH) {
                     const bh = Math.max(36, listH * (listH / totalH));
                     const by = listY + (listH - bh) * (state.libScroll / Math.max(1, totalH - listH));
-                    cv.roundRect(1560, by, 6, bh, 3, withAlpha('#ffffff', 0.35));
-                    cv.scroll = { y: listY, bar: { x: 1560, y: by, w: 6, h: bh } };
+                    cv.roundRect(1560, by, 5, bh, 2.5, withAlpha('#ffffff', 0.28));
+                    cv.scroll = { y: listY, bar: { x: 1560, y: by, w: 5, h: bh } };
                 }
             }
 
             if (hasMini) drawMiniPlayerBar(cv, 44 + panelH + 10);
         }
 
-        /* ---------------- Tab 2: Search (iOS Liquid Glass) ---------------- */
+        /* ---------------- Tab 2: Search ---------------- */
         function drawSearch(cv) {
             const hasMini = !!(player.item && player.state !== 'idle');
             const bottomPad = hasMini ? 66 : 0;
             const panelH = 468 + ex - bottomPad;
 
-            glassPanel(cv, 24, 44, 1552, panelH, 'Search Jellyfin', 22);
+            surfacePanel(cv, 24, 44, 1552, panelH, 'Search Jellyfin', 12);
 
-            // Frosted capsule search bar
-            const sx = 44, sy = 94, sw = 1226, sh = 50;
-            cv.card(sx, sy, sw, sh, 25, [
-                [0, withAlpha('#ffffff', 0.13)],
-                [1, withAlpha('#091122', 0.84)],
-            ]);
-            cv.roundRect(sx + 25, sy + 1, sw - 50, 1.5, 1, withAlpha('#ffffff', 0.32));
-            cv.strokeRoundRect(sx, sy, sw, sh, 25, 1.4, withAlpha(JF_CYAN, 0.72));
-            cv.text(state.searchQuery || 'Tap here to search movies, shows, episodes, music...', sx + 24, sy + 33, 21, state.searchQuery ? GLASS_TEXT : GLASS_DIM);
+            const sx = 44, sy = 92, sw = 1226, sh = 48;
+            cv.roundRect(sx, sy, sw, sh, 10, SURFACE_2);
+            cv.strokeRoundRect(sx, sy, sw, sh, 10, 1.2, state.searchQuery ? ACCENT : BORDER_STRONG);
+            cv.text(state.searchQuery || 'Tap here to search movies, shows, episodes, music...', sx + 20, sy + 31, 20, state.searchQuery ? TEXT : DIM);
             if (cv.own) {
                 const openKb = () => {
                     ctx.sheet(keyboardSheet({
@@ -1037,64 +1176,67 @@ mgu.run({
                         onDone: (val) => runSearch(val),
                     }));
                 };
-                cv.target(sx, sy, sw, sh, openKb, 'searchInput', 25);
-                glassButton(cv, sx + sw + 14, sy + 2, 136, sh - 4, 'Keyboard', openKb, { key: 'searchKb', primary: true, color: JF_CYAN });
-                glassButton(cv, sx + sw + 160, sy + 2, 114, sh - 4, 'Clear', () => {
+                cv.target(sx, sy, sw, sh, openKb, 'searchInput', 10);
+                uiButton(cv, sx + sw + 14, sy + 2, 136, sh - 4, 'Keyboard', openKb, { key: 'searchKb', primary: true });
+                uiButton(cv, sx + sw + 160, sy + 2, 114, sh - 4, 'Clear', () => {
                     state.searchQuery = '';
                     state.searchResults = [];
                     kick();
                 }, { key: 'searchClear' });
             }
 
-            const resY = 160;
-            const resH = panelH - 126;
+            const resY = 158;
+            const resH = panelH - 124;
             if (state.searchLoading) {
-                cv.text('Searching...', 800, resY + 120, 24, JF_CYAN, { align: 'center', font: 'bold' });
+                cv.text('Searching...', 800, resY + 120, 22, DIM, { align: 'center', font: 'bold' });
             } else if (!state.searchQuery) {
                 const rec = cfg.data.recentSearches || [];
                 if (rec.length) {
-                    cv.text('Recent Searches', 44, resY + 26, 20, GLASS_DIM, { font: 'bold' });
-                    let rx = 44, ry = resY + 46;
+                    cv.text('Recent Searches', 44, resY + 24, 18, DIM, { font: 'bold' });
+                    let rx = 44, ry = resY + 42;
                     rec.forEach((term, i) => {
-                        const rw = Math.max(130, cv.textWidth(term, 19, { font: 'bold' }) + 48);
-                        if (rx + rw > 1540) { rx = 44; ry += 54; }
+                        const rw = Math.max(124, cv.textWidth(term, 18, { font: 'bold' }) + 44);
+                        if (rx + rw > 1540) { rx = 44; ry += 50; }
                         if (cv.own) {
-                            glassButton(cv, rx, ry, rw, 42, term, () => runSearch(term), { key: 'recS:' + i });
+                            uiButton(cv, rx, ry, rw, 38, term, () => runSearch(term), { key: 'recS:' + i });
                         }
-                        rx += rw + 14;
+                        rx += rw + 12;
                     });
                 } else {
-                    cv.text('Tap the search bar above to find movies, shows, or songs', 800, resY + 110, 21, GLASS_DIM, { align: 'center' });
+                    cv.text('Tap the search bar above to find movies, shows, or songs', 800, resY + 110, 20, DIM, { align: 'center' });
                 }
             } else if (!state.searchResults.length) {
-                cv.text('No results for "' + state.searchQuery + '"', 800, resY + 120, 22, GLASS_DIM, { align: 'center' });
+                cv.text('No results for "' + state.searchQuery + '"', 800, resY + 120, 21, DIM, { align: 'center' });
             } else {
-                const rowH = 72, gap = 10;
+                const rowH = 70, gap = 10;
                 const totalH = state.searchResults.length * (rowH + gap) - gap;
                 state.searchScroll = G.clamp(state.searchScroll, 0, Math.max(0, totalH - resH));
                 cv.clip(36, resY, 1528, resH);
                 state.searchResults.forEach((it, idx) => {
                     const y = resY + idx * (rowH + gap) - state.searchScroll;
                     if (y + rowH < resY || y > resY + resH) return;
-                    glassCard(cv, 44, y, 1500, rowH, 16);
+                    surfaceCard(cv, 44, y, 1500, rowH, 10);
 
                     const info = art.getInfo(it, 'Primary', 360, 360);
                     const asp = expectedAspect(it, info);
-                    const ph = 54;
-                    const pw = asp >= 1.25 ? 96 : asp >= 0.85 ? 54 : 38;
-                    drawPoster(cv, it, 54, y + 9, pw, ph, 9, 'cover');
+                    const ph = 52;
+                    const pw = asp >= 1.25 ? 92 : asp >= 0.85 ? 52 : 36;
+                    drawPoster(cv, it, 54, y + 9, pw, ph, 6, 'cover');
 
                     const tx = 54 + pw + 18;
-                    cv.text(clipText(cv, it.Name, 21, 900, { font: 'bold' }), tx, y + 32, 21, GLASS_TEXT, { font: 'bold' });
-                    cv.text(clipText(cv, itemSubtitle(it), 16, 900), tx, y + 57, 16, GLASS_DIM);
-                    cv.text(itemBadge(it), 1372, y + 43, 15, JF_CYAN, { align: 'right', font: 'bold' });
+                    cv.text(clipText(cv, it.Name, 20, 900, { font: 'bold' }), tx, y + 31, 20, TEXT, { font: 'bold' });
+                    cv.text(clipText(cv, itemSubtitle(it), 15, 900), tx, y + 55, 15, DIM);
+                    cv.text(itemBadge(it), 1372, y + 42, 14, DIM, { align: 'right', font: 'bold' });
                     if (cv.own) {
                         const playable = it.Type === 'Movie' || it.Type === 'Episode' || it.Type === 'Audio' || it.Type === 'Video';
                         if (playable) {
-                            glassButton(cv, 1400, y + 16, 128, 40, 'Play', () => startPlayItem(it, { queue: state.searchResults, index: idx }), { key: 'splay:' + it.Id, primary: true, color: JF_CYAN });
-                            cv.target(44, y, 1344, rowH, () => openItemDetail(it, state.searchResults), 'sitem:' + it.Id, 16);
+                            const pf = progressFrac(it, cfg);
+                            uiButton(cv, 1400, y + 16, 126, 38, pf > 0 ? 'Resume' : 'Play', () => {
+                                startPlayItem(it, { queue: state.searchResults, index: idx, resume: pf > 0 });
+                            }, { key: 'splay:' + it.Id, primary: true });
+                            cv.target(44, y, 1344, rowH, () => openItemDetail(it, state.searchResults), 'sitem:' + it.Id, 10);
                         } else {
-                            cv.target(44, y, 1500, rowH, () => openLibraryNode(it), 'sdir:' + it.Id, 16);
+                            cv.target(44, y, 1500, rowH, () => openLibraryNode(it), 'sdir:' + it.Id, 10);
                         }
                     }
                 });
@@ -1102,8 +1244,8 @@ mgu.run({
                 if (totalH > resH) {
                     const bh = Math.max(36, resH * (resH / totalH));
                     const by = resY + (resH - bh) * (state.searchScroll / Math.max(1, totalH - resH));
-                    cv.roundRect(1560, by, 6, bh, 3, withAlpha('#ffffff', 0.35));
-                    cv.scroll = { y: resY, bar: { x: 1560, y: by, w: 6, h: bh } };
+                    cv.roundRect(1560, by, 5, bh, 2.5, withAlpha('#ffffff', 0.28));
+                    cv.scroll = { y: resY, bar: { x: 1560, y: by, w: 5, h: bh } };
                 }
             }
 
@@ -1147,19 +1289,19 @@ mgu.run({
             cv.noclip();
         }
 
-        /* ---------------- Tab 3: Player (Liquid Glass Video OSD & Audio Stage) ---------------- */
+        /* ---------------- Tab 3: Player ---------------- */
         function drawPlayer(cv) {
             const p = player.snapshot();
             const fullH = 468 + ex;
 
             if (!p.item || p.state === 'idle') {
                 state.fullscreen = false;
-                glassPanel(cv, 24, 44, 1552, fullH, 'Now Playing', 22);
-                cv.text('Nothing playing right now', 800, 215, 30, GLASS_TEXT, { align: 'center', font: 'bold' });
-                cv.text('Pick a movie, episode, or album from Home or Library', 800, 255, 20, GLASS_DIM, { align: 'center' });
+                surfacePanel(cv, 24, 44, 1552, fullH, 'Now Playing', 12);
+                cv.text('Nothing playing right now', 800, 215, 28, TEXT, { align: 'center', font: 'bold' });
+                cv.text('Pick a movie, episode, or album from Home or Library', 800, 252, 19, DIM, { align: 'center' });
                 if (cv.own) {
-                    glassButton(cv, 594, 296, 194, 48, 'Browse Home', () => { page = 0; kick(); }, { key: 'plGoHome', primary: true, color: JF_CYAN });
-                    glassButton(cv, 812, 296, 194, 48, 'Open Library', () => { page = 1; kick(); }, { key: 'plGoLib' });
+                    uiButton(cv, 594, 294, 194, 46, 'Browse Home', () => { page = 0; kick(); }, { key: 'plGoHome', primary: true });
+                    uiButton(cv, 812, 294, 194, 46, 'Open Library', () => { page = 1; kick(); }, { key: 'plGoLib' });
                 }
                 return;
             }
@@ -1179,7 +1321,7 @@ mgu.run({
                 const vy = isFs ? 0 : 44;
                 const vw = isFs ? 1600 : 1552;
                 const vh = isFs ? (520 + ex) : fullH;
-                const rad = isFs ? 0 : 20;
+                const rad = isFs ? 0 : 12;
 
                 const fsSurf = isFs ? (hideLeft ? (cv.fullSurface || cv.surface) : cv.surface) : null;
                 if (isFs && fsSurf) {
@@ -1194,48 +1336,41 @@ mgu.run({
                     if (p.videoBound && p.hasVideoFrame) {
                         drawScaledVideo(cv, VIDEO_SLOT_ID, vx, vy, vw, vh, rad, p.videoW, p.videoH, scaleMode);
                     }
-                    if (!isFs) cv.strokeRoundRect(vx, vy, vw, vh, rad, 1.25, withAlpha('#ffffff', 0.2));
+                    if (!isFs) cv.strokeRoundRect(vx, vy, vw, vh, rad, 1, BORDER);
                 }
 
                 if (!(p.videoBound && p.hasVideoFrame)) {
-                    const glow = itemAccent(p.item);
-                    cv.card(vx, vy, vw, vh, rad, [[0, withAlpha(glow, 0.35)], [0.55, '#070b15'], [1, '#020409']]);
-                    if (!isFs) cv.strokeRoundRect(vx, vy, vw, vh, rad, 1.25, withAlpha('#ffffff', 0.22));
-                    cv.text(clipText(cv, p.item.Name, 38, 1200, { font: 'bold' }), vx + vw / 2, vy + vh * 0.38, 38, '#ffffff', { align: 'center', font: 'bold' });
-                    cv.text(clipText(cv, itemSubtitle(p.item), 21, 1100), vx + vw / 2, vy + vh * 0.38 + 38, 21, JF_CYAN, { align: 'center' });
+                    cv.roundRect(vx, vy, vw, vh, rad, '#090b0f');
+                    if (!isFs) cv.strokeRoundRect(vx, vy, vw, vh, rad, 1, BORDER);
+                    cv.text(clipText(cv, p.item.Name, 36, 1200, { font: 'bold' }), vx + vw / 2, vy + vh * 0.38, 36, TEXT, { align: 'center', font: 'bold' });
+                    cv.text(clipText(cv, itemSubtitle(p.item), 20, 1100), vx + vw / 2, vy + vh * 0.38 + 36, 20, ACCENT, { align: 'center' });
                     const statusLine = p.state === 'error' ? ('Playback error: ' + p.errorMsg)
                         : p.errorMsg ? p.errorMsg
-                        : p.state === 'loading' ? (p.positionSec > 1 ? ('Seeking to ' + fmtTime(p.positionSec) + '...') : 'Buffering video & audio from Jellyfin...')
+                        : p.state === 'loading' ? (p.positionSec > 1 ? ('Seeking to ' + fmtTime(p.positionSec) + '...') : 'Buffering video & audio...')
                         : 'Decoding video stream...';
-                    cv.text(clipText(cv, statusLine, 19, 1200), vx + vw / 2, vy + vh * 0.56, 19, p.state === 'error' ? RED : AMBER, { align: 'center', font: 'bold' });
+                    cv.text(clipText(cv, statusLine, 18, 1200), vx + vw / 2, vy + vh * 0.56, 18, p.state === 'error' ? RED : DIM, { align: 'center', font: 'bold' });
                 }
 
-                // Floating Liquid Glass OSD overlay
+                // Minimal flat translucent cinema OSD
                 if (state.osdVisible || p.state !== 'playing' || !p.hasVideoFrame) {
-                    const padX = isFs ? 28 : 16;
+                    const padX = isFs ? 24 : 14;
                     const topY = isFs ? 14 : (vy + 12);
-                    // Floating glass top pill bar
-                    cv.card(vx + padX, topY, vw - padX * 2, 54, 20, [
-                        [0, withAlpha('#ffffff', 0.14)],
-                        [0.3, withAlpha('#0b1322', 0.78)],
-                        [1, withAlpha('#050912', 0.86)],
-                    ]);
-                    cv.roundRect(vx + padX + 20, topY + 1, vw - padX * 2 - 40, 1.5, 1, withAlpha('#ffffff', 0.32));
-                    cv.strokeRoundRect(vx + padX, topY, vw - padX * 2, 54, 20, 1.15, withAlpha('#ffffff', 0.24));
-                    cv.text(clipText(cv, p.item.Name, 23, isFs ? 700 : 840, { font: 'bold' }), vx + padX + 22, topY + 34, 23, '#ffffff', { font: 'bold' });
+                    cv.roundRect(vx + padX, topY, vw - padX * 2, 52, 10, withAlpha(BG, 0.84));
+                    cv.strokeRoundRect(vx + padX, topY, vw - padX * 2, 52, 10, 1, BORDER_STRONG);
+                    cv.text(clipText(cv, p.item.Name, 21, isFs ? 700 : 840, { font: 'bold' }), vx + padX + 20, topY + 33, 21, TEXT, { font: 'bold' });
                     const scaleLbl = scaleMode === 'fill' ? 'FILL' : scaleMode === 'zoom' ? 'ZOOM' : 'FIT';
                     const metaRight = p.errorMsg
-                        ? clipText(cv, p.errorMsg, 17, 460)
+                        ? clipText(cv, p.errorMsg, 16, 460)
                         : ((p.fps ? (p.fps + ' fps · ') : '') + scaleLbl + ' · Audio: ' + p.audioBackend);
-                    const rightEdge = isFs && cv.own ? (vx + vw - padX - 308) : (vx + vw - padX - 22);
-                    cv.text(metaRight, rightEdge, topY + 33, 17, p.errorMsg ? AMBER : JF_CYAN, { align: 'right', font: 'num' });
+                    const rightEdge = isFs && cv.own ? (vx + vw - padX - 306) : (vx + vw - padX - 20);
+                    cv.text(metaRight, rightEdge, topY + 32, 16, p.errorMsg ? AMBER : DIM, { align: 'right', font: 'num' });
                     if (isFs && cv.own) {
-                        glassButton(cv, vx + vw - padX - 294, topY + 9, 144, 36, hideLeft ? 'Left Bar: Off' : 'Left Bar: On', () => {
+                        uiButton(cv, vx + vw - padX - 292, topY + 8, 142, 36, hideLeft ? 'Left Bar: Off' : 'Left Bar: On', () => {
                             settings.set('hideLeftBar', !hideLeft, 'user');
                             state.osdAt = Date.now();
                             kick();
                         }, { key: 'fsLeftBar', color: hideLeft ? GREEN : null });
-                        glassButton(cv, vx + vw - padX - 140, topY + 9, 130, 36, 'Exit Full', () => {
+                        uiButton(cv, vx + vw - padX - 140, topY + 8, 130, 36, 'Exit Full', () => {
                             state.fullscreen = false;
                             state.osdVisible = true;
                             state.osdAt = Date.now();
@@ -1243,137 +1378,129 @@ mgu.run({
                         }, { key: 'fsExitTop', color: AMBER });
                     }
 
-                    // Floating Liquid Glass bottom transport dock
-                    const oy = vy + vh - 126;
-                    cv.card(vx + padX, oy, vw - padX * 2, 114, 24, [
-                        [0, withAlpha('#ffffff', 0.14)],
-                        [0.25, withAlpha('#0a1222', 0.84)],
-                        [1, withAlpha('#050912', 0.92)],
-                    ]);
-                    cv.roundRect(vx + padX + 24, oy + 1, vw - padX * 2 - 48, 1.5, 1, withAlpha('#ffffff', 0.34));
-                    cv.strokeRoundRect(vx + padX, oy, vw - padX * 2, 114, 24, 1.2, withAlpha('#ffffff', 0.24));
-                    drawTransportControls(cv, p, vx + padX + 22, oy + 14, vw - padX * 2 - 44);
+                    const oy = vy + vh - 120;
+                    cv.roundRect(vx + padX, oy, vw - padX * 2, 108, 12, withAlpha(BG, 0.88));
+                    cv.strokeRoundRect(vx + padX, oy, vw - padX * 2, 108, 12, 1, BORDER_STRONG);
+                    drawTransportControls(cv, p, vx + padX + 20, oy + 12, vw - padX * 2 - 40);
                 }
                 return;
             }
 
-            /* ---- Liquid Glass Audio / Driving Mode / Queue View ---- */
+            /* ---- Clean Audio / Driving Mode / Queue Stage ---- */
             const leftW = state.showQueue ? 920 : 1016;
-            const titleText = p.drivingLocked ? 'Audio Driving Mode (Video Paused for Safety)'
+            const titleText = p.drivingLocked ? 'Audio Driving Mode (Video Paused)'
                 : p.audioOnly && player.isVideoItem(p.item) ? 'Now Playing · Audio Only'
                 : 'Now Playing';
-            glassPanel(cv, 24, 44, leftW, fullH, titleText, 22);
+            surfacePanel(cv, 24, 44, leftW, fullH, titleText, 12);
 
             if (p.drivingLocked) {
-                glassCard(cv, 46, 92, leftW - 44, 40, 14, AMBER);
-                cv.text('VEHICLE MOVING (' + Math.round(parked.speed() || 0) + ' km/h) — Video paused, audio continues', 66, 118, 18, AMBER, { font: 'bold' });
+                surfaceCard(cv, 46, 90, leftW - 44, 38, 8, AMBER);
+                cv.text('VEHICLE MOVING (' + Math.round(parked.speed() || 0) + ' km/h) — Video paused, audio continues', 64, 114, 17, AMBER, { font: 'bold' });
             }
 
-            const topOff = p.drivingLocked ? 146 : 98;
-            const artH = Math.min(212, fullH - topOff - 126);
+            const topOff = p.drivingLocked ? 142 : 96;
+            const artH = Math.min(212, fullH - topOff - 122);
             const pInfo = art.getInfo(p.item, 'Primary', 360, 360);
             const pAsp = expectedAspect(p.item, pInfo);
             const artW = pAsp >= 1.3 ? Math.min(300, Math.round(artH * 1.55)) : artH;
-            drawPoster(cv, p.item, 48, topOff, artW, artH, 18, 'cover');
+            drawPoster(cv, p.item, 48, topOff, artW, artH, 10, 'cover');
 
             const infoX = 48 + artW + 28;
             const infoW = leftW - (infoX - 24) - 24;
-            cv.text(clipText(cv, p.item.Name, 32, infoW, { font: 'bold' }), infoX, topOff + 40, 32, GLASS_TEXT, { font: 'bold' });
-            cv.text(clipText(cv, itemSubtitle(p.item), 21, infoW), infoX, topOff + 76, 21, JF_CYAN);
+            cv.text(clipText(cv, p.item.Name, 30, infoW, { font: 'bold' }), infoX, topOff + 38, 30, TEXT, { font: 'bold' });
+            cv.text(clipText(cv, itemSubtitle(p.item), 20, infoW), infoX, topOff + 72, 20, ACCENT);
             if (p.errorMsg) {
-                cv.text(clipText(cv, p.errorMsg, 17, infoW), infoX, topOff + 106, 17, RED);
+                cv.text(clipText(cv, p.errorMsg, 16, infoW), infoX, topOff + 102, 16, RED);
             } else {
                 const kbps = Math.round((parseInt(settings.get('audioBitrate'), 10) || 320000) / 1000);
                 const sub2 = 'BMW AUDIO · ' + kbps + ' KBPS · TRACK ' + (p.queueIndex + 1) + ' OF ' + Math.max(1, p.queue.length);
-                cv.text(sub2, infoX, topOff + 106, 15, GLASS_DIM, { font: 'bold' });
+                cv.text(sub2, infoX, topOff + 102, 14, DIM, { font: 'bold' });
             }
 
-            // Sleek translucent Liquid Glass spectrum visualizer
-            const visY = topOff + 126;
-            const visH = Math.max(46, artH - 126);
-            const bars = 26;
+            // Minimal flat spectrum bars
+            const visY = topOff + 124;
+            const visH = Math.max(44, artH - 124);
+            const bars = 28;
             const bw = Math.floor((infoW - (bars - 1) * 6) / bars);
             const nowT = Date.now() / 160;
             for (let i = 0; i < bars; i++) {
                 const amp = p.state === 'playing'
-                    ? (0.16 + 0.84 * Math.abs(Math.sin(nowT * (0.7 + (i % 5) * 0.14) + i * 0.65)))
-                    : 0.12;
-                const bh = Math.max(6, visH * amp);
-                const col = i < bars * 0.5 ? JF_CYAN : JF_PURPLE;
-                cv.roundRect(infoX + i * (bw + 6), visY + visH - bh, bw, bh, Math.min(4, bw / 2), withAlpha(col, p.state === 'playing' ? 0.82 : 0.24));
+                    ? (0.14 + 0.86 * Math.abs(Math.sin(nowT * (0.7 + (i % 5) * 0.14) + i * 0.65)))
+                    : 0.10;
+                const bh = Math.max(4, visH * amp);
+                const col = p.state === 'playing' ? withAlpha(ACCENT, 0.85) : withAlpha('#ffffff', 0.16);
+                cv.roundRect(infoX + i * (bw + 6), visY + visH - bh, bw, bh, 2, col);
             }
 
-            // Bottom transport controls inside left glass panel
-            drawTransportControls(cv, p, 46, 44 + fullH - 118, leftW - 44);
+            drawTransportControls(cv, p, 46, 44 + fullH - 114, leftW - 44);
 
-            // Right panel: Frosted Up Next Queue
+            // Right panel: Up Next Queue
             const qx = 24 + leftW + 18;
             const qw = 1552 - leftW - 18;
-            glassPanel(cv, qx, 44, qw, fullH, 'Up Next (' + p.queue.length + ')', 22);
+            surfacePanel(cv, qx, 44, qw, fullH, 'Up Next (' + p.queue.length + ')', 12);
             const qList = p.queue.slice(0, 7);
             qList.forEach((qi, idx) => {
-                const ry = 98 + idx * 54;
-                if (ry + 46 > 44 + fullH - 12) return;
+                const ry = 94 + idx * 54;
+                if (ry + 44 > 44 + fullH - 12) return;
                 const active = idx === p.queueIndex;
-                glassCard(cv, qx + 16, ry, qw - 32, 46, 14, active ? JF_CYAN : null);
-                cv.text(String(idx + 1), qx + 32, ry + 30, 17, active ? JF_CYAN : GLASS_DIM, { font: 'num' });
-                cv.text(clipText(cv, qi.Name, 18, qw - 140, { font: active ? 'bold' : 'label' }), qx + 60, ry + 30, 18, active ? GLASS_TEXT : GLASS_DIM, { font: active ? 'bold' : 'label' });
-                cv.text(fmtDuration(qi.RunTimeTicks), qx + qw - 28, ry + 30, 15, GLASS_DIM, { align: 'right', font: 'num' });
+                surfaceCard(cv, qx + 16, ry, qw - 32, 44, 8, active ? ACCENT : null);
+                cv.text(String(idx + 1), qx + 32, ry + 29, 16, active ? ACCENT : DIM, { font: 'num' });
+                cv.text(clipText(cv, qi.Name, 17, qw - 138, { font: active ? 'bold' : 'label' }), qx + 58, ry + 29, 17, active ? TEXT : DIM, { font: active ? 'bold' : 'label' });
+                cv.text(fmtDuration(qi.RunTimeTicks), qx + qw - 28, ry + 29, 15, DIM, { align: 'right', font: 'num' });
                 if (cv.own) {
-                    cv.target(qx + 16, ry, qw - 32, 46, () => {
-                        startPlayItem(qi, { queue: p.queue, index: idx, audioOnly: player.userAudioOnly });
-                    }, 'qitem:' + idx, 14);
+                    cv.target(qx + 16, ry, qw - 32, 44, () => {
+                        const resumeItem = player.isVideoItem(qi) && progressFrac(qi, cfg) > 0;
+                        startPlayItem(qi, { queue: p.queue, index: idx, resume: resumeItem, audioOnly: player.userAudioOnly });
+                    }, 'qitem:' + idx, 8);
                 }
             });
         }
 
         function drawTransportControls(cv, p, x, y, w) {
-            const barX = x + 90, barW = w - 180, barY = y + 12;
+            const barX = x + 88, barW = w - 176, barY = y + 12;
             const liveFrac = p.durationSec > 0 ? G.clamp(p.positionSec / p.durationSec, 0, 1) : 0;
             const frac = state.scrubFrac !== null ? state.scrubFrac : liveFrac;
             const shownSec = state.scrubFrac !== null ? Math.round(state.scrubFrac * p.durationSec) : p.positionSec;
-            state.seekBarRect = p.durationSec > 0 ? { x: barX, y: barY - 18, w: barW, h: 46 } : null;
+            state.seekBarRect = p.durationSec > 0 ? { x: barX, y: barY - 18, w: barW, h: 44 } : null;
 
-            cv.text(fmtTime(shownSec), x, y + 22, 19, state.scrubFrac !== null ? JF_CYAN : GLASS_TEXT, { font: 'num' });
-            cv.text(fmtTime(p.durationSec), x + w, y + 22, 19, GLASS_DIM, { align: 'right', font: 'num' });
-            // Frosted glass track + glowing liquid cyan progress + glossy thumb
-            cv.roundRect(barX, barY, barW, 10, 5, withAlpha('#ffffff', 0.18));
-            cv.roundRect(barX, barY, Math.max(10, barW * frac), 10, 5, JF_CYAN);
-            cv.roundRect(barX + 4, barY + 1, Math.max(4, barW * frac - 8), 2.5, 1.5, withAlpha('#ffffff', 0.55));
-            cv.circle(barX + barW * frac, barY + 5, state.scrubFrac !== null ? 13 : 9.5, '#ffffff');
+            cv.text(fmtTime(shownSec), x, y + 20, 18, state.scrubFrac !== null ? ACCENT : TEXT, { font: 'num' });
+            cv.text(fmtTime(p.durationSec), x + w, y + 20, 18, DIM, { align: 'right', font: 'num' });
+            // Ultra-clean 6px flat seek bar + flat circular thumb
+            cv.roundRect(barX, barY, barW, 6, 3, withAlpha('#ffffff', 0.18));
+            cv.roundRect(barX, barY, Math.max(6, barW * frac), 6, 3, state.scrubFrac !== null ? ACCENT : '#ffffff');
+            cv.circle(barX + barW * frac, barY + 3, state.scrubFrac !== null ? 11 : 7.5, '#ffffff');
 
             if (cv.own && p.durationSec > 0) {
                 const segs = 5, sw = barW / segs;
                 for (let s = 0; s < segs; s++) {
                     const targetSec = Math.round(((s + 0.5) / segs) * p.durationSec);
-                    cv.target(barX + s * sw, barY - 12, sw, 34, () => {
+                    cv.target(barX + s * sw, barY - 12, sw, 32, () => {
                         state.osdAt = Date.now();
                         player.seekTo(targetSec);
-                    }, 'seek:' + s, 6);
+                    }, 'seek:' + s, 4);
                 }
             }
 
-            // Capsule Liquid Glass transport pills
-            const by = y + 46, bh = 44;
+            const by = y + 42, bh = 42;
             const isVid = player.isVideoItem(p.item);
             const inVideoStage = isVid && !p.audioOnly && !state.showQueue;
             if (cv.own) {
                 const btns = [
-                    { k: 'trPrev', lbl: 'Prev', w: 84, run: () => { state.osdAt = Date.now(); player.prev(); } },
-                    { k: 'trRw', lbl: '-15s', w: 84, run: () => { state.osdAt = Date.now(); player.seekBy(-15); } },
-                    { k: 'trPlay', lbl: p.state === 'playing' ? 'Pause' : 'Play', w: 128, primary: true, color: JF_CYAN, run: () => { state.osdAt = Date.now(); player.togglePause(); } },
-                    { k: 'trFw', lbl: '+30s', w: 84, run: () => { state.osdAt = Date.now(); player.seekBy(30); } },
-                    { k: 'trNext', lbl: 'Next', w: 84, run: () => { state.osdAt = Date.now(); player.next(); } },
+                    { k: 'trPrev', lbl: 'Prev', w: 82, run: () => { state.osdAt = Date.now(); player.prev(); } },
+                    { k: 'trRw', lbl: '-15s', w: 82, run: () => { state.osdAt = Date.now(); player.seekBy(-15); } },
+                    { k: 'trPlay', lbl: p.state === 'playing' ? 'Pause' : 'Play', w: 124, primary: true, run: () => { state.osdAt = Date.now(); player.togglePause(); } },
+                    { k: 'trFw', lbl: '+30s', w: 82, run: () => { state.osdAt = Date.now(); player.seekBy(30); } },
+                    { k: 'trNext', lbl: 'Next', w: 82, run: () => { state.osdAt = Date.now(); player.next(); } },
                 ];
                 if (inVideoStage) {
                     const sm = videoScaleMode();
                     const scaleLbl = sm === 'fill' ? 'Crop: Fill' : sm === 'zoom' ? 'Crop: Zoom' : 'Crop: Fit';
-                    btns.push({ k: 'trScale', lbl: scaleLbl, w: 130, color: sm !== 'fit' ? GREEN : null, run: () => cycleVideoScale() });
+                    btns.push({ k: 'trScale', lbl: scaleLbl, w: 126, color: sm !== 'fit' ? GREEN : null, run: () => cycleVideoScale() });
                     btns.push({
                         k: 'trFull',
                         lbl: state.fullscreen ? 'Exit Full' : 'Full Screen',
-                        w: 136,
-                        color: state.fullscreen ? AMBER : JF_CYAN,
+                        w: 132,
+                        color: state.fullscreen ? AMBER : ACCENT,
                         run: () => {
                             state.fullscreen = !state.fullscreen;
                             state.osdVisible = true;
@@ -1386,22 +1513,22 @@ mgu.run({
                     btns.push({
                         k: 'trAudio',
                         lbl: p.audioOnly ? (p.drivingLocked ? 'Driving' : 'Show Video') : 'Audio Only',
-                        w: 128,
-                        color: p.audioOnly ? AMBER : JF_PURPLE,
+                        w: 124,
+                        color: p.audioOnly ? AMBER : ACCENT_PURPLE,
                         busy: p.drivingLocked,
                         run: () => { state.osdAt = Date.now(); player.toggleAudioOnly(); },
                     });
                     btns.push({
                         k: 'trQueue',
                         lbl: state.showQueue ? 'Video' : 'Queue',
-                        w: 94,
+                        w: 92,
                         run: () => { state.showQueue = !state.showQueue; if (state.showQueue) state.fullscreen = false; kick(); },
                     });
                 }
                 btns.push({
                     k: 'trStop',
                     lbl: 'Stop',
-                    w: 84,
+                    w: 82,
                     color: RED,
                     run: () => {
                         state.fullscreen = false;
@@ -1414,127 +1541,8 @@ mgu.run({
                 const totalW = btns.reduce((a, b) => a + b.w, 0) + (btns.length - 1) * 10;
                 let bx = x + Math.max(0, (w - totalW) / 2);
                 btns.forEach((b) => {
-                    glassButton(cv, bx, by, b.w, bh, b.lbl, b.run, { key: b.k, primary: b.primary, color: b.color, busy: b.busy });
+                    uiButton(cv, bx, by, b.w, bh, b.lbl, b.run, { key: b.k, primary: b.primary, color: b.color, busy: b.busy });
                     bx += b.w + 10;
-                });
-            }
-        }
-
-        /* ---------------- Tab 4: Connect (iOS Liquid Glass) ---------------- */
-        function drawConnect(cv) {
-            const fullH = 468 + ex;
-            const d = cfg.data;
-            const signed = cfg.isAuthenticated();
-
-            glassPanel(cv, 24, 44, 920, fullH, 'Jellyfin Server & Account', 22);
-
-            const stCol = signed ? GREEN : AMBER;
-            glassCard(cv, 44, 94, 880, 68, 16, stCol);
-            const stHead = signed ? ('Connected: ' + (d.username || 'User') + ' @ ' + (d.serverName || d.serverUrl))
-                : 'Not Connected — Configure Server URL & Sign In';
-            cv.text(clipText(cv, stHead, 21, 840, { font: 'bold' }), 64, 124, 21, stCol, { font: 'bold' });
-            const subLine = state.authMsg || (signed ? d.serverUrl : 'Scan QR on the right with your phone, use Quick Connect, or type below');
-            cv.text(clipText(cv, subLine, 16, 840), 64, 150, 16, GLASS_DIM);
-
-            const fields = [
-                { k: 'fldUrl', label: 'Server URL', val: state.manualUrl || '(tap to enter https://...)', mode: 'url', mask: false, set: (v) => { state.manualUrl = v; } },
-                { k: 'fldUser', label: 'Username', val: state.manualUser || '(tap to enter)', mode: 'text', mask: false, set: (v) => { state.manualUser = v; } },
-                { k: 'fldPass', label: 'Password', val: state.manualPass ? state.manualPass.replace(/./g, '*') : '(optional / tap to enter)', mode: 'text', mask: true, set: (v) => { state.manualPass = v; } },
-            ];
-            fields.forEach((f, i) => {
-                const fy = 178 + i * 56;
-                glassCard(cv, 44, fy, 880, 46, 14);
-                cv.text(f.label, 64, fy + 29, 18, GLASS_DIM, { font: 'bold' });
-                cv.text(clipText(cv, f.val, 19, 640), 220, fy + 29, 19, GLASS_TEXT, { literal: true });
-                if (cv.own) {
-                    cv.target(44, fy, 880, 46, () => {
-                        ctx.sheet(keyboardSheet({
-                            title: f.label,
-                            mode: f.mode,
-                            mask: f.mask,
-                            initial: f.mask ? state.manualPass : (f.k === 'fldUrl' ? state.manualUrl : state.manualUser),
-                            onDone: (val) => { f.set(val); kick(); },
-                        }));
-                    }, f.k, 14);
-                }
-            });
-
-            if (cv.own) {
-                const ay = 354;
-                glassButton(cv, 44, ay, 210, 44, 'Sign In', () => manualSignIn(), { key: 'btnSignIn', primary: true, color: JF_CYAN, busy: state.authBusy });
-                glassButton(cv, 268, ay, 224, 44, 'Quick Connect', () => startQuickConnect(), { key: 'btnQc', color: JF_PURPLE, busy: state.authBusy });
-                if (signed) {
-                    glassButton(cv, 506, ay, 174, 44, 'Sign Out', () => {
-                        player.stop();
-                        cfg.signOut();
-                        art.clear();
-                        state.authMsg = 'Signed out';
-                        loadHome();
-                    }, { key: 'btnSignOut', color: RED });
-                }
-            }
-
-            // Diagnostics footer
-            const dy = 44 + fullH - 80;
-            cv.fillRect(44, dy - 8, 880, 1, withAlpha('#ffffff', 0.14));
-            const up = uplink.summary();
-            cv.text(clipText(cv, up.label, 17, 880, { font: 'bold' }), 44, dy + 18, 17, up.online ? GREEN : RED, { font: 'bold' });
-            const tools = player.tools;
-            const decTxt = tools.ffmpeg ? 'Decoder: FFmpeg + WASM' : 'Decoder: WASM H.264';
-            const audTxt = 'Audio: ' + (tools.bmwAudio ? 'BMW 320k' : tools.ffmpegPulse ? 'Pulse' : tools.pacat ? 'pacat' : tools.ffmpegAlsa ? 'ALSA' : tools.aplay ? 'aplay' : 'PC preview');
-            const gpuVid = ctx.display && ctx.display.hasVideo && ctx.display.hasVideo() ? 'GPU Video: READY' : 'GPU Video: STANDBY';
-            cv.text(decTxt + '   ·   ' + audTxt + '   ·   ' + gpuVid, 44, dy + 44, 16, (tools.bmwAudio || tools.ffmpeg) ? GREEN : JF_CYAN, { font: 'bold' });
-            cv.text('Config: ' + clipText(cv, cfg.file, 14, 880), 44, dy + 66, 14, GLASS_DIM);
-
-            // Right panel: Phone QR Web Setup + Quick Connect
-            glassPanel(cv, 962, 44, 614, fullH, 'Phone Setup (QR) & Quick Connect', 22);
-
-            if (state.qcCode) {
-                glassCard(cv, 986, 98, 566, 150, 18, JF_PURPLE);
-                cv.text('JELLYFIN QUICK CONNECT CODE', 1269, 132, 17, JF_PURPLE, { align: 'center', font: 'bold' });
-                cv.text(state.qcCode.split('').join(' '), 1269, 196, 54, '#ffffff', { align: 'center', font: 'num' });
-                cv.text('Approve this code in Jellyfin -> Settings -> Quick Connect', 1269, 230, 16, GLASS_DIM, { align: 'center' });
-                if (cv.own) {
-                    glassButton(cv, 1169, 264, 200, 42, 'Cancel Code', () => { stopQuickConnect(); kick(); }, { key: 'qcCancel', color: RED });
-                }
-            } else if (state.qrMatrix && setupServer.running) {
-                const qm = state.qrMatrix;
-                const box = 196, pad = 12, cell = (box - 2 * pad) / qm.size;
-                const qx = 988, qy = 98;
-                cv.roundRect(qx, qy, box, box, 16, '#ffffff');
-                for (let my = 0; my < qm.size; my++) {
-                    for (let mx = 0; mx < qm.size; mx++) {
-                        if (qm.get(mx, my)) {
-                            cv.fillRect(qx + pad + mx * cell, qy + pad + my * cell, Math.ceil(cell), Math.ceil(cell), '#000000');
-                        }
-                    }
-                }
-                const tx = qx + box + 24;
-                cv.text('Scan with Phone', tx, qy + 30, 23, GLASS_TEXT, { font: 'bold' });
-                cv.text('Connect phone to car Wi-Fi', tx, qy + 62, 17, GLASS_DIM);
-                cv.text('or same LAN, then open:', tx, qy + 88, 17, GLASS_DIM);
-                cv.text(clipText(cv, state.qrUrl, 18, 340, { font: 'bold' }), tx, qy + 124, 18, JF_CYAN, { font: 'bold' });
-                cv.text('Enter Jellyfin URL & login', tx, qy + 160, 16, GLASS_DIM);
-                cv.text('in your phone browser.', tx, qy + 184, 16, GLASS_DIM);
-            } else {
-                cv.text(setupServer.error ? ('Setup server error: ' + setupServer.error) : 'Phone setup server disabled in Settings', 1269, 198, 18, AMBER, { align: 'center' });
-            }
-
-            cv.fillRect(986, 314, 566, 1, withAlpha('#ffffff', 0.14));
-            const svY = 342;
-            cv.text('Saved Servers', 986, svY, 18, GLASS_DIM, { font: 'bold' });
-            const saved = cfg.data.savedServers.slice(0, 3);
-            if (!saved.length) {
-                cv.text('No saved servers yet', 986, svY + 34, 16, GLASS_DIM);
-            } else {
-                saved.forEach((sv, idx) => {
-                    const ry = svY + 14 + idx * 42;
-                    if (ry + 36 > 44 + fullH - 8) return;
-                    glassCard(cv, 986, ry, 566, 36, 12);
-                    cv.text(clipText(cv, (sv.name || sv.url) + '  (' + sv.url + ')', 16, 530), 1004, ry + 24, 16, GLASS_TEXT);
-                    if (cv.own) {
-                        cv.target(986, ry, 566, 36, () => { state.manualUrl = sv.url; kick(); }, 'savedSrv:' + idx, 12);
-                    }
                 });
             }
         }
@@ -1546,13 +1554,8 @@ mgu.run({
 
             const t = ctx.theme();
             const isCinemaFs = !!(page === 3 && state.fullscreen && player.item && player.state !== 'idle' && !player.audioOnly && player.isVideoItem(player.item) && !state.showQueue);
-            const cv = ctx.canvas(1600, 520).clear(isCinemaFs ? '#000000' : '#04070f');
+            const cv = ctx.canvas(1600, 520).clear(isCinemaFs ? '#000000' : BG);
             ex = G.pageBottom(cv) - G.BOTTOM;
-
-            if (!isCinemaFs) {
-                const bgTint = (page === 3 && player.item) ? itemAccent(player.item) : JF_CYAN;
-                drawGlassBackdrop(cv, 520 + ex, bgTint);
-            }
 
             state.seekBarRect = null;
             const badges = [];
@@ -1560,7 +1563,7 @@ mgu.run({
             else badges.push({ text: 'OFFLINE', color: RED });
 
             if (player.drivingLocked) badges.push({ text: 'AUDIO ONLY', color: AMBER });
-            else if (player.state === 'playing') badges.push({ text: 'PLAYING', color: JF_CYAN });
+            else if (player.state === 'playing') badges.push({ text: 'PLAYING', color: ACCENT });
 
             if (isCinemaFs) {
                 cv.fullscreen = true;
@@ -1572,8 +1575,7 @@ mgu.run({
             if (page === 0) drawHome(cv);
             else if (page === 1) drawLibrary(cv);
             else if (page === 2) drawSearch(cv);
-            else if (page === 3) drawPlayer(cv);
-            else drawConnect(cv);
+            else drawPlayer(cv);
 
             dirty = false;
             return ui.image('MAIN_GFX', cv);

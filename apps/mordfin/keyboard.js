@@ -1,15 +1,24 @@
 'use strict';
 /**
- * keyboard.js - On-screen touch + rotary controller keyboard sheet for BMW MGU.
+ * keyboard.js - Sleek flat modern on-screen touch + rotary controller keyboard sheet for BMW MGU.
  *
  * Works with ctx.sheet() (kit/runtime/sheet.js interface: draw, move, press, back, top).
  * Supports URL entry shortcuts (http://, https://, :8096, .local, .com), masked password
- * display, uppercase/lowercase, and numbers/symbols.
+ * display, uppercase/lowercase, numbers/symbols, and Hebrew (עב) layout.
  */
 const { withAlpha } = require('./kit/canvas');
-const { pill, TOP } = require('./kit/sheet');
+const { TOP } = require('./kit/sheet');
 
 const W = 1600;
+const BG = '#090b0f';
+const INPUT_BG = '#141821';
+const KEY_BG = '#181d29';
+const KEY_SPECIAL = '#222938';
+const ACCENT = '#0ea5e9';
+const AMBER = '#f59e0b';
+const TEXT = '#f5f7fa';
+const BORDER = withAlpha('#ffffff', 0.09);
+
 const ROWS_LOWER = [
     ['1', '2', '3', '4', '5', '6', '7', '8', '9', '0', '-', '.'],
     ['q', 'w', 'e', 'r', 't', 'y', 'u', 'i', 'o', 'p', ':', '/'],
@@ -45,7 +54,6 @@ function keyboardSheet(opts) {
         if (lang === 'he') return ROWS_HEBREW;
         const base = shift ? ROWS_UPPER : ROWS_LOWER;
         if (!allowHebrew) return base;
-        // Include LANG toggle key in bottom row for English <-> Hebrew switching
         return base.slice(0, 3).concat([['LANG'].concat(base[3])]);
     }
 
@@ -90,28 +98,26 @@ function keyboardSheet(opts) {
     return {
         title: opts.title || 'Enter Text',
         draw(r, t) {
-            // Liquid Glass dark backdrop
-            r.gradientRect(0, 0, W, 560, [[0, '#050812'], [0.55, '#0b1426'], [1, '#050912']]);
-            const S = t.sel || '#00a4dc';
+            r.clear(BG);
+            const S = ACCENT;
             const targets = [];
             const keys = flatKeys();
             focus = Math.max(0, Math.min(keys.length - 1, focus));
 
-            // Title + frosted liquid-glass input capsule
-            r.text(opts.title || 'Enter Text', 44, TOP + 34, 28, '#f5f8ff', { font: 'bold' });
-            const boxX = 44, boxY = TOP + 48, boxW = W - 88, boxH = 56;
-            r.card(boxX, boxY, boxW, boxH, 16, [[0, withAlpha('#ffffff', 0.13)], [0.45, withAlpha('#0e1729', 0.85)], [1, withAlpha('#080d18', 0.92)]]);
-            r.roundRect(boxX + 18, boxY + 1, boxW - 36, 2, 1, withAlpha('#ffffff', 0.35));
-            r.strokeRoundRect(boxX, boxY, boxW, boxH, 16, 1.8, withAlpha(S, 0.8));
+            // Title + clean flat input field
+            r.text(opts.title || 'Enter Text', 44, TOP + 30, 26, TEXT, { font: 'bold' });
+            const boxX = 44, boxY = TOP + 44, boxW = W - 88, boxH = 54;
+            r.roundRect(boxX, boxY, boxW, boxH, 10, INPUT_BG);
+            r.strokeRoundRect(boxX, boxY, boxW, boxH, 10, 1.5, S);
             const shown = mask ? value.replace(/./g, '*') : value;
             const textStr = shown || (opts.placeholder || '');
             const clipped = textStr.length > 62 ? '...' + textStr.slice(-59) : textStr;
-            r.text(clipped + (shown ? '|' : ''), boxX + 22, boxY + 38, 28, shown ? '#ffffff' : withAlpha('#ffffff', 0.45), { font: 'label', literal: true });
+            r.text(clipped + (shown ? '|' : ''), boxX + 20, boxY + 36, 26, shown ? TEXT : withAlpha('#ffffff', 0.42), { font: 'label', literal: true });
 
             let idx = 0;
             let curY = boxY + boxH + 14;
 
-            // Optional URL shortcuts strip (Liquid Glass pills)
+            // Optional URL shortcuts strip
             if (isUrl) {
                 const gap = 10;
                 const sw = (boxW - gap * (URL_SHORTCUTS.length - 1)) / URL_SHORTCUTS.length;
@@ -119,15 +125,15 @@ function keyboardSheet(opts) {
                     const x = boxX + si * (sw + gap);
                     const on = controller && idx === focus;
                     const myIdx = idx++;
-                    r.card(x, curY, sw, 40, 20, [[0, on ? withAlpha(S, 0.48) : withAlpha('#00a4dc', 0.24)], [1, withAlpha('#0068a8', 0.14)]]);
-                    r.strokeRoundRect(x, curY, sw, 40, 20, on ? 2 : 1.1, on ? '#ffffff' : withAlpha('#6fd8ff', 0.45));
-                    r.text(sc, x + sw / 2, curY + 27, 20, '#ffffff', { align: 'center', font: 'bold', literal: true });
-                    targets.push({ x, y: curY, w: sw, h: 40, act: () => { focus = myIdx; return applyItem(keys[myIdx]); } });
+                    r.roundRect(x, curY, sw, 38, 8, on ? withAlpha(S, 0.28) : withAlpha(S, 0.14));
+                    r.strokeRoundRect(x, curY, sw, 38, 8, on ? 2 : 1, on ? '#ffffff' : withAlpha(S, 0.38));
+                    r.text(sc, x + sw / 2, curY + 25, 19, on ? '#ffffff' : S, { align: 'center', font: 'bold', literal: true });
+                    targets.push({ x, y: curY, w: sw, h: 38, act: () => { focus = myIdx; return applyItem(keys[myIdx]); } });
                 });
-                curY += 50;
+                curY += 48;
             }
 
-            // Key grid (4 rows, frosted glass keys)
+            // Key grid (4 rows, sleek flat keys)
             const rows = currentRows();
             const keyH = isUrl ? 54 : 62;
             const gapX = 8, gapY = 8;
@@ -141,37 +147,43 @@ function keyboardSheet(opts) {
                     const on = controller && idx === focus;
                     const myIdx = idx++;
                     const isSpecial = k === 'SHIFT' || k === 'BKSP' || k === 'SPACE' || k === 'LANG';
-                    const activeShift = (k === 'SHIFT' && shift) || (k === 'LANG' && lang === 'he');
-                    const stops = on
-                        ? [[0, withAlpha(S, 0.55)], [1, withAlpha(S, 0.3)]]
-                        : activeShift
-                        ? [[0, withAlpha('#1ec8ff', 0.46)], [1, withAlpha('#0078c8', 0.3)]]
-                        : isSpecial
-                        ? [[0, withAlpha('#ffffff', 0.17)], [1, withAlpha('#ffffff', 0.08)]]
-                        : [[0, withAlpha('#ffffff', 0.11)], [1, withAlpha('#ffffff', 0.04)]];
-                    r.card(kx, curY, kw, keyH, 14, stops);
-                    r.roundRect(kx + 10, curY + 1, Math.max(4, kw - 20), 1.5, 1, withAlpha('#ffffff', on || activeShift ? 0.45 : 0.22));
-                    r.strokeRoundRect(kx, curY, kw, keyH, 14, on ? 2.2 : 1.1, on ? '#ffffff' : activeShift ? withAlpha('#7ae0ff', 0.8) : withAlpha('#ffffff', 0.2));
+                    const activeToggle = (k === 'SHIFT' && shift) || (k === 'LANG' && lang === 'he');
+                    const fill = on ? S : activeToggle ? S : isSpecial ? KEY_SPECIAL : KEY_BG;
+                    const fg = (on || activeToggle) ? '#090b0f' : TEXT;
+                    r.roundRect(kx, curY, kw, keyH, 8, fill);
+                    r.strokeRoundRect(kx, curY, kw, keyH, 8, on ? 2 : 1, on ? '#ffffff' : activeToggle ? S : BORDER);
                     const disp = k === 'LANG' ? (lang === 'he' ? 'EN' : 'עב') : k === 'SHIFT' ? (shift ? 'ABC' : 'SYM') : k === 'BKSP' ? 'DEL' : k === 'SPACE' ? 'SPACE' : k;
-                    r.text(disp, kx + kw / 2, curY + keyH / 2 + 9, isSpecial ? 20 : 25, '#ffffff', { align: 'center', font: 'bold', literal: true });
+                    r.text(disp, kx + kw / 2, curY + keyH / 2 + 8, isSpecial ? 19 : 24, fg, { align: 'center', font: 'bold', literal: true });
                     targets.push({ x: kx, y: curY, w: kw, h: keyH, act: () => { focus = myIdx; return applyItem(keys[myIdx]); } });
                     kx += kw + gapX;
                 });
                 curY += keyH + gapY;
             });
 
-            // Bottom action pills: Clear, Cancel, Done
-            const ay = curY + 6;
+            // Bottom action buttons: Clear, Cancel, Done
+            const ay = curY + 8;
             const actSpecs = [
-                { label: 'Clear', x: boxX, w: 190, color: '#ffb020' },
-                { label: 'Cancel', x: boxX + boxW - 420, w: 190, color: null },
-                { label: opts.doneLabel || 'Done', x: boxX + boxW - 210, w: 210, color: '#00a4dc', primary: true },
+                { label: 'Clear', x: boxX, w: 186, color: AMBER },
+                { label: 'Cancel', x: boxX + boxW - 412, w: 186, color: null },
+                { label: opts.doneLabel || 'Done', x: boxX + boxW - 210, w: 210, primary: true },
             ];
             actSpecs.forEach((a) => {
                 const on = controller && idx === focus;
                 const myIdx = idx++;
-                pill(r, t, a.x, ay, a.w, 48, a.label, on || (!controller && a.primary), { color: a.color });
-                targets.push({ x: a.x, y: ay, w: a.w, h: 48, act: () => { focus = myIdx; return applyItem(keys[myIdx]); } });
+                if (a.primary) {
+                    r.roundRect(a.x, ay, a.w, 46, 8, '#f5f7fa');
+                    if (on) r.strokeRoundRect(a.x, ay, a.w, 46, 8, 2, S);
+                    r.text(a.label, a.x + a.w / 2, ay + 30, 20, '#090b0f', { align: 'center', font: 'bold' });
+                } else if (a.color) {
+                    r.roundRect(a.x, ay, a.w, 46, 8, withAlpha(a.color, on ? 0.28 : 0.15));
+                    r.strokeRoundRect(a.x, ay, a.w, 46, 8, on ? 2 : 1, withAlpha(a.color, on ? 0.9 : 0.4));
+                    r.text(a.label, a.x + a.w / 2, ay + 30, 20, a.color, { align: 'center', font: 'bold' });
+                } else {
+                    r.roundRect(a.x, ay, a.w, 46, 8, on ? '#2a3346' : KEY_SPECIAL);
+                    r.strokeRoundRect(a.x, ay, a.w, 46, 8, on ? 2 : 1, on ? '#ffffff' : withAlpha('#ffffff', 0.14));
+                    r.text(a.label, a.x + a.w / 2, ay + 30, 20, TEXT, { align: 'center', font: 'bold' });
+                }
+                targets.push({ x: a.x, y: ay, w: a.w, h: 46, act: () => { focus = myIdx; return applyItem(keys[myIdx]); } });
             });
 
             return targets;
