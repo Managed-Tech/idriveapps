@@ -45,6 +45,7 @@ function assertReadOnly(sid, data) {
 function assertPhase2Control(sid, data) {
     if (!Array.isArray(data)) throw new Error('CONTROL BLOCK: invalid payload');
     if (sid === 0x10 && data.length === 1 && (data[0] === 0x01 || data[0] === 0x03)) return;
+    if (sid === 0x14 && data.length === 3 && data[0] === 0xFF && data[1] === 0xFF && data[2] === 0xFF) return;
     if (sid === 0x31 && data.length === 3 && data[0] === 0x01 && data[1] === 0xAB && data[2] === 0x78) return;
     if (sid === 0x2E && data.length === 4 && data[0] === 0xDC && data[1] === 0x11) return;
     if (sid === 0x2E && data.length === 6) {
@@ -109,6 +110,7 @@ class AirSuspReader {
         this.controlBusy = false;
         this.lastControlResult = '';
         this.lastControlOk = null;
+        this.lastDtcClearMsg = '';
         this.controlLog = [];
     }
 
@@ -477,6 +479,32 @@ class AirSuspReader {
             if (this.controlLog.length > 20) this.controlLog.shift();
             this.controlBusy = false;
             this.dumpSnapshot(null);
+        }
+    }
+
+    /**
+     * Clear fault memory on VDP 0x76 ONLY (UDS 14 FF FF FF), then re-read DTCs (19 02 0C).
+     * Triggered behind a 2-press confirm button on Tab 3.
+     */
+    async clearVdpDtcs() {
+        if (this.controlBusy) return { ok: false, error: 'Busy' };
+        this.controlBusy = true;
+        this.lastDtcClearMsg = 'Clearing VDP 0x76 DTCs...';
+        try {
+            const r = await this._physicalControl(0x14, [0xFF, 0xFF, 0xFF]);
+            if (!r.ok) {
+                this.lastDtcClearMsg = 'Clear failed: ' + r.error;
+                return { ok: false, error: r.error };
+            }
+            await sleep(250);
+            await this.readDtcs('VDP');
+            this.lastDtcClearMsg = 'VDP 0x76 DTCs cleared';
+            return { ok: true };
+        } catch (e) {
+            this.lastDtcClearMsg = 'Clear err: ' + String(e.message || e);
+            return { ok: false, error: String(e.message || e) };
+        } finally {
+            this.controlBusy = false;
         }
     }
 

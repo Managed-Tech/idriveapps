@@ -47,7 +47,8 @@ mgu.run({
 
         let page = 0;
         let selectedPreset = 3; // Normal
-        let diagView = 0;       // 0 = Raw DIDs, 1 = ECUs (22 F1 50), 2 = VDP DIDs (0x22)
+        let customMm = -10;     // Stepper-adjustable custom offset (-60..+60 mm, 5 mm steps)
+        let diagView = 0;       // 0 = Diff, 1 = Raw DIDs, 2 = ECUs, 3 = VDP DIDs
         let ex = 0;
         let dumpStatus = '';
 
@@ -312,33 +313,51 @@ mgu.run({
                 const col = idx % cols, row = Math.floor(idx / cols);
                 const px = 44 + col * (cw + gapX);
                 const py = 102 + row * (ch + gapY);
+                const isCustom = p.id === 'test10';
+                const mmVal = isCustom ? customMm : p.targetOffsetMm;
                 const sel = idx === selectedPreset;
-                const accent = p.extended ? AMBER : BLUE;
+                const accent = (p.extended || Math.abs(mmVal) > 40) ? AMBER : BLUE;
                 cv.roundRect(px, py, cw, ch, 10, sel ? withAlpha(accent, 0.18) : withAlpha('#ffffff', 0.04));
                 cv.strokeRoundRect(px, py, cw, ch, 10, sel ? 2 : 1, sel ? accent : p.extended ? withAlpha(AMBER, 0.35) : withAlpha('#ffffff', 0.14));
-                cv.text(p.label + (p.extended ? '  [EXT]' : ''), px + 18, py + 34, 23, sel ? t.text : (p.extended ? AMBER : t.dim), { font: 'bold' });
-                const off = (p.targetOffsetMm > 0 ? '+' : '') + p.targetOffsetMm + ' mm';
+                const title = isCustom ? 'Custom Step' : (p.label + (p.extended ? '  [EXT]' : ''));
+                cv.text(title, px + 18, py + 34, 23, sel ? t.text : (p.extended ? AMBER : t.dim), { font: 'bold' });
+                const off = (mmVal > 0 ? '+' : '') + mmVal + ' mm';
                 cv.text(off, px + cw - 18, py + 34, 23, sel ? accent : t.dim, { align: 'right', font: 'num' });
-                cv.text(p.desc, px + 18, py + 62, 17, t.dim);
-                if (cv.own) {
-                    cv.target(px, py, cw, ch, () => { selectedPreset = idx; }, 'preset:' + p.id, 10);
+                if (isCustom && cv.own) {
+                    cv.text('Fine tune (±5 mm)', px + 18, py + 62, 16, t.dim);
+                    G.button(cv, t, px + cw - 186, py + 41, 82, 30, '-5 mm', () => {
+                        selectedPreset = idx;
+                        customMm = Math.max(-60, customMm - 5);
+                    }, { key: 'custMinus' });
+                    G.button(cv, t, px + cw - 96, py + 41, 82, 30, '+5 mm', () => {
+                        selectedPreset = idx;
+                        customMm = Math.min(60, customMm + 5);
+                    }, { key: 'custPlus' });
+                    cv.target(px, py, cw - 196, ch, () => { selectedPreset = idx; }, 'preset:' + p.id, 10);
+                } else {
+                    cv.text(p.desc, px + 18, py + 62, 17, t.dim);
+                    if (cv.own) {
+                        cv.target(px, py, cw, ch, () => { selectedPreset = idx; }, 'preset:' + p.id, 10);
+                    }
                 }
             });
 
             // Phase 2 Apply + Direct DC11 Level + OEM Reset action bar
             const fy = 462 + ex;
+            const targetMm = selPreset.id === 'test10' ? customMm : selPreset.targetOffsetMm;
+            const targetLabel = selPreset.id === 'test10' ? 'Custom' : selPreset.label;
             if (cv.own) {
                 const applyLbl = reader.controlBusy
                     ? 'Sending...'
-                    : ('Apply ' + selPreset.label + ' (' + (selPreset.targetOffsetMm >= 0 ? '+' : '') + selPreset.targetOffsetMm + 'mm)');
+                    : ('Apply ' + targetLabel + ' (' + (targetMm >= 0 ? '+' : '') + targetMm + 'mm)');
                 G.button(cv, t, 44, fy, 330, 38, applyLbl, () => {
-                    reader.applyHeightOffset(selPreset.targetOffsetMm, interlock);
-                }, { key: 'applyPreset', primary: il.armed, color: selPreset.extended ? AMBER : BLUE, busy: !il.armed || reader.controlBusy });
+                    reader.applyHeightOffset(targetMm, interlock);
+                }, { key: 'applyPreset', primary: il.armed, color: Math.abs(targetMm) > 40 ? AMBER : BLUE, busy: !il.armed || reader.controlBusy });
 
-                const dc11Code = selPreset.targetOffsetMm < 0 ? C.CONTROL.VEHICLE_HEIGHT_ENUM.LOW
-                    : selPreset.targetOffsetMm > 0 ? C.CONTROL.VEHICLE_HEIGHT_ENUM.HIGH
+                const dc11Code = targetMm < 0 ? C.CONTROL.VEHICLE_HEIGHT_ENUM.LOW
+                    : targetMm > 0 ? C.CONTROL.VEHICLE_HEIGHT_ENUM.HIGH
                     : C.CONTROL.VEHICLE_HEIGHT_ENUM.NORMAL;
-                const dc11Name = selPreset.targetOffsetMm < 0 ? 'Low' : selPreset.targetOffsetMm > 0 ? 'High' : 'Norm';
+                const dc11Name = targetMm < 0 ? 'Low' : targetMm > 0 ? 'High' : 'Norm';
                 G.button(cv, t, 386, fy, 178, 38, 'DC11 ' + dc11Name, () => {
                     reader.applyDirectLevel(dc11Code, dc11Name, interlock);
                 }, { key: 'dc11Btn', color: BLUE, busy: !il.armed || reader.controlBusy });
@@ -481,9 +500,15 @@ mgu.run({
                     cv.text('0x' + hex(d.status, 2) + ' ' + info.label, 624, y, 19, sc, { align: 'right', font: 'bold' });
                 });
             }
-            if (cv.own && reader.isMock()) {
-                G.button(cv, t, 44, 462 + ex, 210, 38, reader.mock.injectSampleDtc ? 'Clear Sim DTC' : 'Inject Sim DTC',
-                    () => { reader.mock.toggleSampleDtc(); reader.readDtcs('VDP'); }, { key: 'simDtc' });
+            if (cv.own) {
+                G.button(cv, t, 44, 462 + ex, 224, 38, 'Clear VDP DTCs',
+                    () => { reader.clearVdpDtcs(); }, { key: 'clearVdpDtc', confirm: true, color: AMBER, busy: reader.controlBusy });
+                if (reader.isMock()) {
+                    G.button(cv, t, 280, 462 + ex, 190, 38, reader.mock.injectSampleDtc ? 'Clear Sim DTC' : 'Inject Sim DTC',
+                        () => { reader.mock.toggleSampleDtc(); reader.readDtcs('VDP'); }, { key: 'simDtc' });
+                } else if (reader.lastDtcClearMsg) {
+                    cv.text(reader.lastDtcClearMsg, 624, 488 + ex, 17, GREEN, { align: 'right' });
+                }
             }
 
             // Bottom-right: Before/After Level-Move Diff & Read-Only Discovery

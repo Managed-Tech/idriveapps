@@ -166,6 +166,10 @@ class MockUdsProvider {
             return [0x59, 0x02, mask, 0x48, 0x0A, 0xB4, 0x04];
         }
 
+        if (sid === 0x14 && data && data.length === 3 && data[0] === 0xFF && data[1] === 0xFF && data[2] === 0xFF) {
+            this.injectSampleDtc = false;
+            return [0x54];
+        }
         if (sid === 0x10 && data && (data[0] === 0x01 || data[0] === 0x03)) {
             return [0x50, data[0], 0x00, 0x32, 0x01, 0xF4];
         }

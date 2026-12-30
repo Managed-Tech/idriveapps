@@ -2,7 +2,7 @@
   "id": "yourname_airsusp",
   "title": "Air Suspension",
   "description": "Read-only BMW X5 (G05) 2-axle air suspension monitor for VDP and EHC: 4-corner ride heights, factory level, safety interlock status, and UDS diagnostics",
-  "version": "0.2.2",
+  "version": "0.2.3",
   "vendor": "custom",
   "loggingId": "OAAS",
   "iconGlyph": "AIR",
