@@ -47,7 +47,6 @@ function assertPhase2Control(sid, data) {
     if (sid === 0x10 && data.length === 1 && (data[0] === 0x01 || data[0] === 0x03)) return;
     if (sid === 0x14 && data.length === 3 && data[0] === 0xFF && data[1] === 0xFF && data[2] === 0xFF) return;
     if (sid === 0x31 && data.length === 3 && data[0] === 0x01 && data[1] === 0xAB && data[2] === 0x78) return;
-    if (sid === 0x2E && data.length === 4 && data[0] === 0xDC && data[1] === 0x11) return;
     if (sid === 0x2E && data.length === 6) {
         const did = hex(data[0], 2) + hex(data[1], 2);
         if (ALLOWED_OFFSET_DIDS.has(did)) return;

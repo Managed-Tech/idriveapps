@@ -316,22 +316,22 @@ mgu.run({
                 const isCustom = p.id === 'test10';
                 const mmVal = isCustom ? customMm : p.targetOffsetMm;
                 const sel = idx === selectedPreset;
-                const accent = (p.extended || Math.abs(mmVal) > 40) ? AMBER : BLUE;
+                const accent = (p.extended || Math.abs(mmVal) >= 25) ? AMBER : BLUE;
                 cv.roundRect(px, py, cw, ch, 10, sel ? withAlpha(accent, 0.18) : withAlpha('#ffffff', 0.04));
                 cv.strokeRoundRect(px, py, cw, ch, 10, sel ? 2 : 1, sel ? accent : p.extended ? withAlpha(AMBER, 0.35) : withAlpha('#ffffff', 0.14));
-                const title = isCustom ? 'Custom Step' : (p.label + (p.extended ? '  [EXT]' : ''));
+                const title = isCustom ? 'Custom Step' : p.label;
                 cv.text(title, px + 18, py + 34, 23, sel ? t.text : (p.extended ? AMBER : t.dim), { font: 'bold' });
                 const off = (mmVal > 0 ? '+' : '') + mmVal + ' mm';
                 cv.text(off, px + cw - 18, py + 34, 23, sel ? accent : t.dim, { align: 'right', font: 'num' });
                 if (isCustom && cv.own) {
-                    cv.text('Fine tune (±5 mm)', px + 18, py + 62, 16, t.dim);
+                    cv.text('Safe range (-25..+25)', px + 18, py + 62, 16, t.dim);
                     G.button(cv, t, px + cw - 186, py + 41, 82, 30, '-5 mm', () => {
                         selectedPreset = idx;
-                        customMm = Math.max(-60, customMm - 5);
+                        customMm = Math.max(-25, customMm - 5);
                     }, { key: 'custMinus' });
                     G.button(cv, t, px + cw - 96, py + 41, 82, 30, '+5 mm', () => {
                         selectedPreset = idx;
-                        customMm = Math.min(60, customMm + 5);
+                        customMm = Math.min(25, customMm + 5);
                     }, { key: 'custPlus' });
                     cv.target(px, py, cw - 196, ch, () => { selectedPreset = idx; }, 'preset:' + p.id, 10);
                 } else {
@@ -342,7 +342,7 @@ mgu.run({
                 }
             });
 
-            // Phase 2 Apply + Direct DC11 Level + OEM Reset action bar
+            // Phase 2 Apply (-25..+25 mm safe cap) + OEM Reset action bar
             const fy = 462 + ex;
             const targetMm = selPreset.id === 'test10' ? customMm : selPreset.targetOffsetMm;
             const targetLabel = selPreset.id === 'test10' ? 'Custom' : selPreset.label;
@@ -350,19 +350,11 @@ mgu.run({
                 const applyLbl = reader.controlBusy
                     ? 'Sending...'
                     : ('Apply ' + targetLabel + ' (' + (targetMm >= 0 ? '+' : '') + targetMm + 'mm)');
-                G.button(cv, t, 44, fy, 330, 38, applyLbl, () => {
+                G.button(cv, t, 44, fy, 420, 38, applyLbl, () => {
                     reader.applyHeightOffset(targetMm, interlock);
-                }, { key: 'applyPreset', primary: il.armed, color: Math.abs(targetMm) > 40 ? AMBER : BLUE, busy: !il.armed || reader.controlBusy });
+                }, { key: 'applyPreset', primary: il.armed, color: Math.abs(targetMm) >= 25 ? AMBER : BLUE, busy: !il.armed || reader.controlBusy });
 
-                const dc11Code = targetMm < 0 ? C.CONTROL.VEHICLE_HEIGHT_ENUM.LOW
-                    : targetMm > 0 ? C.CONTROL.VEHICLE_HEIGHT_ENUM.HIGH
-                    : C.CONTROL.VEHICLE_HEIGHT_ENUM.NORMAL;
-                const dc11Name = targetMm < 0 ? 'Low' : targetMm > 0 ? 'High' : 'Norm';
-                G.button(cv, t, 386, fy, 178, 38, 'DC11 ' + dc11Name, () => {
-                    reader.applyDirectLevel(dc11Code, dc11Name, interlock);
-                }, { key: 'dc11Btn', color: BLUE, busy: !il.armed || reader.controlBusy });
-
-                G.button(cv, t, 576, fy, 168, 38, 'OEM Reset', () => {
+                G.button(cv, t, 478, fy, 210, 38, 'OEM Reset (AB78)', () => {
                     reader.resetToFactoryOem(interlock);
                 }, { key: 'oemReset', color: GREEN, busy: !il.armed || reader.controlBusy });
             }

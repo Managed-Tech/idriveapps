@@ -51,31 +51,26 @@ const LEVELS = [
 ];
 
 const PRESETS = [
-    { id: 'ultralow', label: 'Ultra Low', levelId: 0, targetOffsetMm: -60, extended: true, desc: 'Extended low (-60 mm)' },
-    { id: 'load', label: 'Load', levelId: 1, targetOffsetMm: -40, extended: false, desc: 'Factory loading height (-40 mm)' },
-    { id: 'sport', label: 'Sport -20 mm', levelId: 2, targetOffsetMm: -20, extended: false, desc: 'Factory sport stance (-20 mm)' },
-    { id: 'normal', label: 'Normal', levelId: 3, targetOffsetMm: 0, extended: false, desc: 'Factory standard height (0 mm)' },
-    { id: 'high', label: 'High +20 mm', levelId: 4, targetOffsetMm: 20, extended: false, desc: 'Factory Offroad 1 (+20 mm)' },
-    { id: 'offroad2', label: 'Offroad 2 +40 mm', levelId: 5, targetOffsetMm: 40, extended: false, desc: 'Factory Offroad 2 (+40 mm)' },
-    { id: 'maxlift', label: 'Max Lift', levelId: 6, targetOffsetMm: 60, extended: true, desc: 'Extended high (+60 mm)' },
-    { id: 'test10', label: 'Test -10 mm', levelId: 3, targetOffsetMm: -10, extended: false, desc: 'Safe small test step (-10 mm)' },
+    { id: 'low25', label: 'Low -25 mm', levelId: 1, targetOffsetMm: -25, extended: true, desc: 'Max safe drop (stacks w/ Load)' },
+    { id: 'sport20', label: 'Sport -20 mm', levelId: 2, targetOffsetMm: -20, extended: false, desc: 'Sport stance (-20 mm offset)' },
+    { id: 'mildlow', label: 'Mild -10 mm', levelId: 2, targetOffsetMm: -10, extended: false, desc: 'Subtle daily drop (-10 mm)' },
+    { id: 'normal', label: 'Stock 0 mm', levelId: 3, targetOffsetMm: 0, extended: false, desc: 'Factory nominal baseline (0 mm)' },
+    { id: 'mildlift', label: 'Mild +10 mm', levelId: 4, targetOffsetMm: 10, extended: false, desc: 'Subtle daily lift (+10 mm)' },
+    { id: 'trail20', label: 'Trail +20 mm', levelId: 4, targetOffsetMm: 20, extended: false, desc: 'Raised stance (+20 mm offset)' },
+    { id: 'lift25', label: 'Lift +25 mm', levelId: 5, targetOffsetMm: 25, extended: true, desc: 'Max safe lift (stacks w/ Offroad)' },
+    { id: 'test10', label: 'Custom Step', levelId: 3, targetOffsetMm: -10, extended: false, desc: 'Fine tune (-25..+25 mm)' },
 ];
 
 /* ---------- Verified Phase 2 Control IDs (VDP 0x76, SGBD 0F1F50 / vdp_g11.prg) ---------- */
+// Hard-capped to -25..+25 mm: larger single-step writes to DC2C..2F exceed VDP plausibility (DTC 483124..483127).
 const CONTROL = {
-    MIN_OFFSET_MM: -60,
-    MAX_OFFSET_MM: 60,
+    MIN_OFFSET_MM: -25,
+    MAX_OFFSET_MM: 25,
     OFFSET_DIDS: {
         fl: 'DC2C', // STEUERN_HOEHENSTAENDE_OFFSET_VL (float32 BE mm)
         fr: 'DC2D', // STEUERN_HOEHENSTAENDE_OFFSET_VR (float32 BE mm)
         rl: 'DC2E', // STEUERN_HOEHENSTAENDE_OFFSET_HL (float32 BE mm)
         rr: 'DC2F', // STEUERN_HOEHENSTAENDE_OFFSET_HR (float32 BE mm)
-    },
-    VEHICLE_HEIGHT_DID: 'DC11', // STEUERN_EHC_VEHICLE_HEIGHT (uint16 BE)
-    VEHICLE_HEIGHT_ENUM: {
-        LOW: 0x0002,    // Tiefniveau
-        NORMAL: 0x0008, // Standardniveau
-        HIGH: 0x0010,   // Hochniveau
     },
     OFFSET_RESET_RID: 'AB78',   // STEUERN_HOEHENSTAENDE_OFFSET_RESET (0x31 01 AB 78)
 };

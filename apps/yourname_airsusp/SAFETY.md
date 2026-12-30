@@ -54,13 +54,11 @@
    - If the car rolls (`speedKmh >= 0.5 km/h`) or the speed signal goes stale, the controller MUST immediately enter `FAULT_RECOVERY` -> `DISARMED`.
 4. **Ignition & Vehicle Condition Gate:**
    - `VehicleCondition.statusConditionVehicle` must be `>= 7` (ignition on / drive-ready) and not parked-and-locked.
-5. **Strict Mechanical / mm Bounds (Factory & Extended Envelopes):**
-   - All requested target offsets MUST be clamped and validated against verified G05 air-spring travel limits before any command is constructed:
-     - **Factory Envelope (default):** `-40 mm` (`L1 Load`) to `+40 mm` (`L5 Offroad 2`).
-     - **Extended Envelope (opt-in, parked-only):** `-60 mm` (`L0 Ultra Low`) to `+60 mm` (`L6 Max Lift`).
-       - Extended levels (`< -40 mm` or `> +40 mm`) MUST require an explicit extended-range opt-in setting (off by default), MUST only execute while stationary (`Speed == 0 km/h`) and in Park (`P`), and MUST immediately hand control back to OEM EHC (`L3 Normal`) on any wheel movement (`>= 0.5 km/h`) or selector change out of Park to avoid bump-stop / rebound-stop damage while driving.
-     - **Max single-step delta:** `<= 40 mm` per command (extended transitions step through `-40 mm` / `+40 mm` with plausibility verification).
-     - **Max cross-axle / left-right skew:** `<= 15 mm` (abort if sensor plausibility indicates a stuck valve or corner skew > 15 mm).
+5. **Strict Mechanical / mm Bounds (Verified Live on 2019 G05 VDP `0x76` / `0F1F50`):**
+   - All `2E DC 2C..2F` (`STEUERN_HOEHENSTAENDE_OFFSET_*`) writes are hard-clamped to **`-25 mm` .. `+25 mm`**:
+     - Live testing confirmed that larger single-step writes (`±40..±60 mm`) exceed VDP's internal `HOEHENSTANDSABGLEICH` plausibility window and trigger DTCs `483124`–`483127` (`adjustment implausible`) + `-3383 mm` uncalibrated sentinel.
+     - Staying within **`-25..+25 mm`** keeps VDP fault-free while allowing the factory center-console air suspension levels (`Load -40 mm` .. `Offroad 2 +40 mm`) to stack safely on top (up to `-65..+65 mm` effective range).
+   - **Max cross-axle / left-right skew:** `<= 15 mm`.
 6. **ECU Identity Verification Gate:**
    - Phase 2 actuation MUST refuse to arm unless both `VDP` (`0x76`) and `EHC` have answered `22 F1 50` (SGBD ID) with a verified G05 SGBD identifier and `mockUds` is `false`.
 7. **Automatic Disarm & Return Control to OEM EHC:**
