@@ -938,7 +938,7 @@ mgu.run({
                     cv.text(clipText(cv, itemSubtitle(p.item), 22, 1100), vx + vw / 2, vy + vh * 0.36 + 38, 22, JF_CYAN, { align: 'center' });
                     const statusLine = p.state === 'error' ? ('Playback error: ' + p.errorMsg)
                         : p.errorMsg ? p.errorMsg
-                        : p.state === 'loading' ? 'Buffering video & BMW audio from Jellyfin...'
+                        : p.state === 'loading' ? (p.positionSec > 1 ? ('Seeking to ' + fmtTime(p.positionSec) + '...') : 'Buffering video & BMW audio from Jellyfin...')
                         : p.simulated ? 'DEMO VIDEO PREVIEW · Built-in WASM H.264 & BMW Audio ready'
                         : 'Decoding video stream (' + p.videoBackend + ')...';
                     cv.text(clipText(cv, statusLine, 19, 1200), vx + vw / 2, vy + vh * 0.58, 19, p.state === 'error' ? RED : AMBER, { align: 'center', font: 'bold' });
@@ -1039,11 +1039,11 @@ mgu.run({
             cv.roundRect(barX, barY, barW, 10, 5, withAlpha('#ffffff', 0.2));
             cv.roundRect(barX, barY, Math.max(8, barW * frac), 10, 5, JF_CYAN);
             cv.circle(barX + barW * frac, barY + 5, 9, '#ffffff');
-            // 5 coarse seek segments for effortless touch / rotary tapping
+            // 10 seek segments (0%..90%) for accurate touch / rotary seeking
             if (cv.own && p.durationSec > 0) {
-                const segs = 5, sw = barW / segs;
+                const segs = 10, sw = barW / segs;
                 for (let s = 0; s < segs; s++) {
-                    const targetSec = Math.round(((s + 0.5) / segs) * p.durationSec);
+                    const targetSec = s === 0 ? 0 : Math.round((s / segs) * p.durationSec);
                     cv.target(barX + s * sw, barY - 12, sw, 34, () => {
                         state.osdAt = Date.now();
                         player.seekTo(targetSec);

@@ -120,6 +120,8 @@ class BmwAudioPlayer {
         this.pausedAtMs = 0;
         this.isPaused = false;
         this.playing = false;
+        this.playReady = false;
+        this.playStartedAt = 0;
         this.tickWaiter = null;
 
         this.onTime = opts.onTime || (() => {});
@@ -190,25 +192,26 @@ class BmwAudioPlayer {
 
     _handleTime(v) {
         if (!v || typeof v !== 'object') return;
+        if (!this.playing || this.isPaused || !this.playReady) return;
         const el = typeof v.elapsed === 'number' ? v.elapsed : (typeof v.elapsedTime === 'number' ? v.elapsedTime : null);
         const tot = typeof v.total === 'number' ? v.total : (typeof v.totalTime === 'number' ? v.totalTime : 0);
         if (el === null) return;
         if (tot <= 1 && el === 0) return; // initial {0, 1} right after playFile
+        // Drop any lingering high-timestamp event from the previous file right after seek/switch
+        if (this.elapsedMs === 0 && el > 10000 && (Date.now() - this.playStartedAt) < 2500) return;
         if (this.tickWaiter) {
             const w = this.tickWaiter;
             this.tickWaiter = null;
             w();
         }
         this.elapsedMs = el;
-        if (this.playing && !this.isPaused) {
-            this.onTime(this.baseOffsetMs + el, tot);
-        }
+        this.onTime(this.baseOffsetMs + el, tot);
     }
 
     _handleState(v) {
         const s = typeof v === 'string' ? v : (v && (v.playerState || v.name || String(v))) || '';
         this.onState(s);
-        if (/STOPPED|IDLE/.test(s) && this.playing && !this.isPaused) {
+        if (/STOPPED|IDLE/.test(s) && this.playing && !this.isPaused && this.playReady) {
             if (!this.dlDone) {
                 // File was still downloading when mediaengine reached early EOF: replay seamlessly once more data arrives
                 const resumeMs = this.elapsedMs;
@@ -220,12 +223,14 @@ class BmwAudioPlayer {
                 }, 800);
             } else if (this.elapsedMs > 2000) {
                 this.playing = false;
+                this.playReady = false;
                 this.onEnded();
             }
         }
     }
 
     _handleError(v) {
+        if (!this.playing || !this.playReady) return;
         const errName = (v && (v.error || v.name)) || String(v || '');
         this.log.warn('bmw_audio: playbackErrorEvent ' + errName);
         if (/ITEM_UNPLAYABLE/.test(errName) && this.playing && !this.isPaused && !this.dlDone) {
@@ -252,35 +257,52 @@ class BmwAudioPlayer {
         } catch (e) {}
     }
 
-    async _connectAndPlayFile(filePath) {
+    async _connectAndPlayFile(filePath, myGen, stopPrevPromise) {
+        if (stopPrevPromise) {
+            try { await stopPrevPromise; } catch (e) {}
+        }
+        if (this.gen !== myGen) return;
         if (!(await this.init())) throw new Error(this.initError || 'BMW MediaPlayer unavailable');
-        if (this.cc.isAvailable) {
-            const deadline = Date.now() + 4000;
-            while (!(await this.cc.isAvailable())) {
-                if (Date.now() > deadline) throw new Error('BMW CommandControl not available');
-                await sleep(100);
+        if (this.gen !== myGen) return;
+        // Reuse existing CommandControl speaker connection on seeks; only connect if not already routed
+        if (this.connId === null) {
+            if (this.cc.isAvailable) {
+                const deadline = Date.now() + 4000;
+                while (!(await this.cc.isAvailable())) {
+                    if (this.gen !== myGen) return;
+                    if (Date.now() > deadline) throw new Error('BMW CommandControl not available');
+                    await sleep(100);
+                }
             }
+            let r = await this.signals.call(this.cc, 'connect', { sourceID: SOURCE_ID, sinkID: SINK_ID }, 5000);
+            if (this.gen !== myGen) return;
+            if (r && r.amError === 'E_ALREADY_EXISTS') {
+                await this._dropLeftovers();
+                if (this.gen !== myGen) return;
+                r = await this.signals.call(this.cc, 'connect', { sourceID: SOURCE_ID, sinkID: SINK_ID }, 5000);
+                if (this.gen !== myGen) return;
+            }
+            if (!r || (r.amError !== 'E_OK' && r.amError !== 'E_ALREADY_EXISTS')) {
+                throw new Error('BMW audio connect failed: ' + (r && r.amError));
+            }
+            this.connId = (r.mainConnectionID !== undefined && r.mainConnectionID !== null) ? r.mainConnectionID : -1;
         }
-        let r = await this.signals.call(this.cc, 'connect', { sourceID: SOURCE_ID, sinkID: SINK_ID }, 5000);
-        if (r && r.amError === 'E_ALREADY_EXISTS') {
-            await this._dropLeftovers();
-            r = await this.signals.call(this.cc, 'connect', { sourceID: SOURCE_ID, sinkID: SINK_ID }, 5000);
-        }
-        if (!r || (r.amError !== 'E_OK' && r.amError !== 'E_ALREADY_EXISTS')) {
-            throw new Error('BMW audio connect failed: ' + (r && r.amError));
-        }
-        this.connId = (r.mainConnectionID !== undefined && r.mainConnectionID !== null) ? r.mainConnectionID : -1;
         const p = await this.signals.call(this.mp, 'playFile', { path: filePath, languageCode: LANG_CODE }, 5000);
+        if (this.gen !== myGen) return;
         this.log.info('bmw_audio: playFile(' + path.basename(filePath) + ') -> ' + JSON.stringify(p));
         if (!p || p.EntError !== 'OK') {
             throw new Error('BMW playFile failed: ' + (p && p.EntError));
         }
+        this.playStartedAt = Date.now();
+        this.playReady = true;
     }
 
     async _replayAt(filePath, targetMs) {
         if (!this.mp) return;
         const p = await this.signals.call(this.mp, 'playFile', { path: filePath, languageCode: LANG_CODE }, 5000);
         if (!p || p.EntError !== 'OK') throw new Error('BMW replay playFile failed: ' + (p && p.EntError));
+        this.playStartedAt = Date.now();
+        this.playReady = true;
         if (targetMs > 500) {
             await new Promise((res) => {
                 this.tickWaiter = res;
@@ -296,9 +318,14 @@ class BmwAudioPlayer {
      */
     async playUrl(audioUrl, startOffsetSec, ext) {
         const myGen = ++this.gen;
+        this.playReady = false;
         this._abortDownload();
-        this._cleanupFiles();
         this._ensureTmpDir();
+
+        // Stop any currently playing MediaPlayer track immediately (serialized before playFile)
+        const stopPrev = (this.mp && (this.playing || this.isPaused))
+            ? this.signals.call(this.mp, 'sendButtonEvent', { button: 'STOP', action: 'PRESS' }, 2000).catch(() => {})
+            : Promise.resolve();
 
         this.baseOffsetMs = Math.max(0, Math.round((startOffsetSec || 0) * 1000));
         this.elapsedMs = 0;
@@ -310,8 +337,10 @@ class BmwAudioPlayer {
 
         const file = path.join(this.tmpDir, 'mordfin_' + process.pid + '_' + myGen + '.' + (ext || 'mp3'));
         this.currentFile = file;
+        this._cleanupFiles(file);
 
         const ok = await this.init();
+        if (this.gen !== myGen) return;
         if (!ok) throw new Error(this.initError || 'BMW MediaPlayer unavailable');
 
         let fd;
@@ -328,8 +357,8 @@ class BmwAudioPlayer {
             const kickPlay = () => {
                 if (started || this.gen !== myGen) return;
                 started = true;
-                this._connectAndPlayFile(file).then(() => resolve(), (err) => {
-                    if (this.gen === myGen) { this.playing = false; reject(err); }
+                this._connectAndPlayFile(file, myGen, stopPrev).then(() => resolve(), (err) => {
+                    if (this.gen === myGen) { this.playing = false; this.playReady = false; reject(err); }
                 });
             };
 
@@ -343,7 +372,7 @@ class BmwAudioPlayer {
                     port: parsed.port || (isHttps ? 443 : 80),
                     path: parsed.path || '/',
                     method: 'GET',
-                    headers: { 'User-Agent': 'Mordfin/1.1.0 (BMW MGU)' },
+                    headers: { 'User-Agent': 'Mordfin/1.1.1 (BMW MGU)' },
                     timeout: 20000,
                 };
                 if (isHttps && this.allowInsecureTls) reqOpts.rejectUnauthorized = false;
@@ -409,6 +438,7 @@ class BmwAudioPlayer {
     async pause() {
         if (!this.playing || this.isPaused) return;
         this.isPaused = true;
+        this.playReady = false;
         this.pausedAtMs = this.elapsedMs;
         if (this.mp) {
             // BMW MediaPlayer ignores PAUSE; STOP actually pauses it cleanly
@@ -429,12 +459,14 @@ class BmwAudioPlayer {
     }
 
     async stop() {
-        this.gen++;
+        const myGen = ++this.gen;
+        this.playReady = false;
         this.playing = false;
         this.isPaused = false;
         this._abortDownload();
         if (this.mp) {
             await this.signals.call(this.mp, 'sendButtonEvent', { button: 'STOP', action: 'PRESS' }, 2000).catch(() => {});
+            if (this.gen !== myGen) return;
         }
         if (this.cc && this.connId !== null) {
             const id = this.connId;
@@ -444,6 +476,7 @@ class BmwAudioPlayer {
             } else {
                 await this._dropLeftovers();
             }
+            if (this.gen !== myGen) return;
         }
         this._cleanupFiles();
     }
@@ -463,16 +496,17 @@ class BmwAudioPlayer {
         this._closeFd();
     }
 
-    _cleanupFiles() {
+    _cleanupFiles(keepFile) {
+        const keepBase = keepFile ? path.basename(keepFile) : '';
         try {
             if (!fs.existsSync(this.tmpDir)) return;
             fs.readdirSync(this.tmpDir).forEach((f) => {
-                if (f.indexOf('mordfin_' + process.pid + '_') === 0) {
+                if (f.indexOf('mordfin_' + process.pid + '_') === 0 && f !== keepBase) {
                     try { fs.unlinkSync(path.join(this.tmpDir, f)); } catch (e) {}
                 }
             });
         } catch (e) {}
-        this.currentFile = '';
+        if (!keepFile) this.currentFile = '';
     }
 }
 

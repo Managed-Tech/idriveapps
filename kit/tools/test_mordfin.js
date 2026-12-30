@@ -517,6 +517,129 @@ function httpJson(port, method, urlPath, bodyObj) {
         mp3Srv.close();
     });
 
+    await test('seek: unique PlaySessionId per seek, Static=false, ActiveEncodings cleanup, no BMW stop/play race', async () => {
+        const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'mordfin-seek-'));
+        const reqs = [];
+        const deletedSessions = [];
+        const mockJf = http.createServer((req, res) => {
+            const urlObj = require('url').parse(req.url, true);
+            reqs.push({ method: req.method, pathname: urlObj.pathname, query: urlObj.query });
+            if (req.method === 'DELETE' && urlObj.pathname === '/Videos/ActiveEncodings') {
+                deletedSessions.push(urlObj.query.playSessionId);
+                res.writeHead(204);
+                res.end();
+                return;
+            }
+            if (urlObj.pathname.indexOf('/Audio/') === 0) {
+                res.writeHead(200, { 'Content-Type': 'audio/mpeg' });
+                res.end(Buffer.alloc(32768, 0xbb));
+                return;
+            }
+            if (urlObj.pathname.indexOf('/Videos/') === 0) {
+                res.writeHead(200, { 'Content-Type': 'video/mp2t' });
+                res.end(Buffer.alloc(188 * 4, 0x00));
+                return;
+            }
+            res.writeHead(204);
+            res.end();
+        });
+        await new Promise((res) => mockJf.listen(0, '127.0.0.1', res));
+        const jfUrl = 'http://127.0.0.1:' + mockJf.address().port;
+
+        const cfg = new MordfinConfig(tmp);
+        cfg.setSession(jfUrl, { AccessToken: 'TOK', User: { Id: 'U1', Name: 'mord' } }, { ServerName: 'JF' });
+        const jf = new JellyfinClient(cfg);
+        const item = { Id: 'ep1', Name: 'Episode 1', Type: 'Episode', RunTimeTicks: 1260 * 10000000, MediaSources: [{ Id: 'ms1' }] };
+
+        // 1. Verify audioMp3Url & wasmVideoTsUrl generate unique PlaySessionIds + Static=false + StartTimeTicks
+        const uA1 = require('url').parse(jf.audioMp3Url(item, 0), true).query;
+        const uA2 = require('url').parse(jf.audioMp3Url(item, 120), true).query;
+        const uV1 = require('url').parse(jf.wasmVideoTsUrl(item, { startSec: 0 }), true).query;
+        const uV2 = require('url').parse(jf.wasmVideoTsUrl(item, { startSec: 120 }), true).query;
+        assert.strictEqual(uA2.Static, 'false');
+        assert.strictEqual(uA2.Context, 'Streaming');
+        assert.strictEqual(uA2.MediaSourceId, 'ms1');
+        assert.strictEqual(uA2.StartTimeTicks, String(120 * 10000000));
+        assert.strictEqual(uV2.Static, 'false');
+        assert.strictEqual(uV2.StartTimeTicks, String(120 * 10000000));
+        assert.notStrictEqual(uA1.PlaySessionId, uA2.PlaySessionId, 'audio seek must get new PlaySessionId');
+        assert.notStrictEqual(uV1.PlaySessionId, uV2.PlaySessionId, 'video seek must get new PlaySessionId');
+        assert.notStrictEqual(uA2.PlaySessionId, uV2.PlaySessionId, 'audio & video must have distinct PlaySessionIds');
+
+        // 2. Verify MordfinPlayer play -> seekTo(300) -> seekBy(30) sends fresh PlaySessionIds, StartTimeTicks, and reuses BMW CommandControl without racing stop/delete
+        const calls = [];
+        const subs = {};
+        let connectCount = 0;
+        let disconnectCount = 0;
+        const mockSignals = {
+            _mockBmwAudio: true,
+            hasNative: () => true,
+            proxy: async (iface) => ({ iface, isAvailable: async () => true, getValue: async () => [] }),
+            on: async (p, name, fn) => { subs[name] = fn; },
+            call: async (p, method, params) => {
+                calls.push({ iface: p.iface, method, params });
+                if (method === 'connect') { connectCount++; return { mainConnectionID: 7, amError: 'E_OK' }; }
+                if (method === 'disconnect') { disconnectCount++; return { amError: 'E_OK' }; }
+                if (method === 'sendButtonEvent') {
+                    await new Promise((r) => setTimeout(r, 15)); // simulate async SOME/IP latency
+                    return { EntError: 'OK' };
+                }
+                if (method === 'playFile') {
+                    assert(fs.existsSync(params.path), 'seek audio file must still exist when playFile runs');
+                    return { EntError: 'OK' };
+                }
+                return { EntError: 'OK' };
+            },
+        };
+        const settingsMap = { videoQuality: '720p', maxBitrate: '4000000', audioOutput: 'bmw', transcode: 'auto' };
+        const fakeCtx = { log: { info() {}, warn() {}, error() {} }, settings: { get: (k) => settingsMap[k] }, signals: mockSignals, video() {} };
+        const player = new MordfinPlayer(fakeCtx, cfg, jf);
+
+        player.play(item, { startSec: 0 });
+        await new Promise((r) => setTimeout(r, 80));
+        // Simulate stale high elapsed event right before seek
+        if (subs.currentItemTime) subs.currentItemTime({ elapsed: 5000, total: 1260000 });
+
+        // Seek to 300s, then quickly seekBy(+30) -> 330s
+        player.seekTo(300);
+        await new Promise((r) => setTimeout(r, 80));
+        player.seekBy(30);
+        await new Promise((r) => setTimeout(r, 120));
+
+        const audioReqs = reqs.filter((r) => r.pathname.indexOf('/Audio/ep1/stream.mp3') === 0);
+        const videoReqs = reqs.filter((r) => r.pathname.indexOf('/Videos/ep1/stream.ts') === 0);
+        assert(audioReqs.length >= 3, 'expected 3 audio stream requests (play + 2 seeks), got ' + audioReqs.length);
+        assert(videoReqs.length >= 3, 'expected 3 video stream requests (play + 2 seeks), got ' + videoReqs.length);
+
+        // Every request must have a distinct PlaySessionId
+        const allSids = audioReqs.concat(videoReqs).map((r) => r.query.PlaySessionId);
+        assert.strictEqual(new Set(allSids).size, allSids.length, 'all audio/video PlaySessionIds must be unique across seeks');
+
+        // Verify StartTimeTicks on the seeks (300s and ~330s)
+        assert.strictEqual(audioReqs[1].query.StartTimeTicks, String(300 * 10000000));
+        assert.strictEqual(videoReqs[1].query.StartTimeTicks, String(300 * 10000000));
+        const seek2Ticks = Number(audioReqs[2].query.StartTimeTicks);
+        assert(seek2Ticks >= 329 * 10000000 && seek2Ticks <= 332 * 10000000, 'seekBy(+30) ticks expected ~330s, got ' + seek2Ticks);
+
+        // Verify previous encodings were cleaned up on Jellyfin
+        assert(deletedSessions.length >= 4, 'expected ActiveEncodings cleanup for prior audio+video sessions, got ' + deletedSessions.length);
+
+        // Verify CommandControl connection was reused across seeks (connected once, never disconnected until stop)
+        assert.strictEqual(connectCount, 1, 'should connect CommandControl once and reuse across seeks');
+        assert.strictEqual(disconnectCount, 0, 'should not disconnect CommandControl during seeks');
+
+        // Also test explicit stop() immediately followed by playUrl() race guard
+        const aud = player.bmwAudio;
+        const stopP = aud.stop();
+        const playP = aud.playUrl(jfUrl + '/Audio/ep1/stream.mp3?PlaySessionId=race1', 60, 'mp3');
+        await Promise.all([stopP, playP]);
+        assert(fs.existsSync(aud.currentFile), 'in-flight stop() must not delete new playUrl() file');
+
+        player.stop();
+        await new Promise((r) => setTimeout(r, 60));
+        mockJf.close();
+    });
+
     await test('build: dist/mordfin declares mguInternet: true and BMW MediaPlayer/CommandControl signals', () => {
         const pkgFile = path.join(ROOT, 'dist', 'mordfin', 'source', 'package.json');
         const manFile = path.join(ROOT, 'dist', 'mordfin', 'source', 'manifest.json');

@@ -343,9 +343,35 @@ class JellyfinClient {
         }
     }
 
+    /** Generate a unique PlaySessionId so Jellyfin creates a fresh transcode job instead of reusing a cached 0:00 file. */
+    nextPlaySessionId(tag) {
+        this._sessionSeq = (this._sessionSeq || 0) + 1;
+        return 'mordfin-' + Date.now().toString(36) + '-' + this._sessionSeq + (tag ? ('-' + tag) : '');
+    }
+
+    _mediaSourceId(item) {
+        if (!item) return undefined;
+        if (Array.isArray(item.MediaSources) && item.MediaSources.length && item.MediaSources[0] && item.MediaSources[0].Id) {
+            return item.MediaSources[0].Id;
+        }
+        return item.Id || undefined;
+    }
+
+    /** Tell Jellyfin to stop & clean up a previous transcode job (called on seek / stop). */
+    stopActiveEncodings(playSessionId) {
+        if (!this.cfg.isAuthenticated() || !playSessionId) return Promise.resolve();
+        return this.request('DELETE', '/Videos/ActiveEncodings', {
+            query: {
+                deviceId: this.cfg.data.deviceId,
+                playSessionId: playSessionId,
+            },
+            timeout: 4000,
+        }).catch(() => {});
+    }
+
     /**
      * Build a stream URL tuned for BMW MGU Apollo Lake hardware.
-     * opts: { audioOnly, quality ('480p'|'720p'|'1080p'), maxBitrate, transcode ('auto'|'always'|'direct'), startSec }
+     * opts: { audioOnly, quality ('480p'|'720p'|'1080p'), maxBitrate, transcode ('auto'|'always'|'direct'), startSec, playSessionId }
      */
     streamUrl(item, opts) {
         opts = opts || {};
@@ -354,7 +380,9 @@ class JellyfinClient {
         if (!base || !item || !item.Id) return '';
         const id = encodeURIComponent(item.Id);
         const isAudio = opts.audioOnly || item.Type === 'Audio' || item.MediaType === 'Audio';
-        const startTicks = opts.startSec > 1 ? Math.floor(opts.startSec * TICKS_PER_SEC) : 0;
+        const startTicks = opts.startSec >= 0.5 ? Math.floor(opts.startSec * TICKS_PER_SEC) : 0;
+        const psid = opts.playSessionId || this.nextPlaySessionId('s');
+        const msid = this._mediaSourceId(item);
 
         if (isAudio) {
             // Audio stream (works for both Music tracks and Video in Audio-Only Driving Mode!)
@@ -362,6 +390,8 @@ class JellyfinClient {
                 const q = {
                     UserId: this.cfg.data.userId,
                     DeviceId: this.cfg.data.deviceId,
+                    PlaySessionId: psid,
+                    MediaSourceId: msid,
                     Container: 'mp3,aac,m4a,flac,ogg,wav',
                     TranscodingContainer: 'mp3',
                     TranscodingProtocol: 'http',
@@ -374,6 +404,10 @@ class JellyfinClient {
             }
             // Audio track extracted from a video item (for Audio-Only Driving Mode!)
             const aq = {
+                Static: 'false',
+                Context: 'Streaming',
+                MediaSourceId: msid,
+                PlaySessionId: psid,
                 AudioCodec: 'aac',
                 AudioBitRate: 192000,
                 AudioChannels: 2,
@@ -396,6 +430,10 @@ class JellyfinClient {
             : { w: 1280, h: 720 };
         const bitrate = parseInt(opts.maxBitrate, 10) || 4000000;
         const vq = {
+            Static: 'false',
+            Context: 'Streaming',
+            MediaSourceId: msid,
+            PlaySessionId: psid,
             VideoCodec: 'h264',
             AudioCodec: 'aac',
             MaxWidth: dim.w,
@@ -413,13 +451,18 @@ class JellyfinClient {
     }
 
     /** Universal MP3 audio stream URL for BMW native MediaPlayer (works for Music, Movies, and Episodes). */
-    audioMp3Url(item, startSec) {
+    audioMp3Url(item, startSec, playSessionId) {
         const base = normalizeServerUrl(this.cfg.data.serverUrl);
         const tok = this.cfg.data.accessToken;
         if (!base || !item || !item.Id) return '';
         const id = encodeURIComponent(item.Id);
-        const startTicks = startSec > 1 ? Math.floor(startSec * TICKS_PER_SEC) : 0;
+        const startTicks = startSec >= 0.5 ? Math.floor(startSec * TICKS_PER_SEC) : 0;
+        const psid = playSessionId || this.nextPlaySessionId('a');
         const aq = {
+            Static: 'false',
+            Context: 'Streaming',
+            MediaSourceId: this._mediaSourceId(item),
+            PlaySessionId: psid,
             AudioCodec: 'mp3',
             AudioBitRate: 160000,
             AudioChannels: 2,
@@ -438,12 +481,17 @@ class JellyfinClient {
         const tok = this.cfg.data.accessToken;
         if (!base || !item || !item.Id) return '';
         const id = encodeURIComponent(item.Id);
-        const startTicks = opts.startSec > 1 ? Math.floor(opts.startSec * TICKS_PER_SEC) : 0;
+        const startTicks = opts.startSec >= 0.5 ? Math.floor(opts.startSec * TICKS_PER_SEC) : 0;
+        const psid = opts.playSessionId || this.nextPlaySessionId('v');
         const q = opts.quality || '720p';
         // Tune resolution for Apollo Lake Node 8 WASM decode speed; mgu-render GLES2 scales cleanly to full screen
         const dim = (q === '360p' || q === '480p') ? { w: 480, h: 270, br: 900000 }
             : { w: 640, h: 360, br: 1400000 };
         const vq = {
+            Static: 'false',
+            Context: 'Streaming',
+            MediaSourceId: this._mediaSourceId(item),
+            PlaySessionId: psid,
             VideoCodec: 'h264',
             Profile: 'baseline',
             Level: '31',
