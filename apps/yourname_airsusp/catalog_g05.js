@@ -204,6 +204,27 @@ const PROBE_LIST = [
     { ecu: 'EHC', did: 'D903' },
 ];
 
+/** Build a range of 4-hex DID strings from start..end inclusive. */
+function didRange(start, end) {
+    const out = [];
+    for (let v = start; v <= end; v++) out.push(v.toString(16).toUpperCase().padStart(4, '0'));
+    return out;
+}
+
+// High-yield BMW CLAR VDP (0x76, SGBD 0F1F50) read-only 0x22 discovery candidates.
+const VDP_DISCOVERY_DIDS = [
+    'F101', 'F150', 'F180', 'F186', 'F187', 'F18A', 'F18C', 'F190',
+]
+    .concat(didRange(0xD000, 0xD01F))
+    .concat(didRange(0xD100, 0xD11F))
+    .concat(didRange(0xDA00, 0xDA1F))
+    .concat(didRange(0xDB00, 0xDB1F))
+    .concat(didRange(0xDC00, 0xDC1F))
+    .concat(didRange(0xDD00, 0xDD1F))
+    .concat(didRange(0x4000, 0x400F))
+    .concat(didRange(0x5000, 0x500F))
+    .concat(didRange(0x6000, 0x600F));
+
 /**
  * Decode a raw UDS 0x22 response for a catalog DID.
  * Always returns raw hex and NRC details so unverified DIDs can be logged cleanly.
@@ -299,6 +320,7 @@ module.exports = {
     NOMINAL_BASE_MM,
     DIDS,
     PROBE_LIST,
+    VDP_DISCOVERY_DIDS,
     decodeDidResponse,
     probeReadOnlyDids,
     levelById,

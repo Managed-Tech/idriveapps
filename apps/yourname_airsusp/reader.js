@@ -14,6 +14,7 @@
 const fs = require('fs');
 const path = require('path');
 const { Diag, parseDtcReply, hex, NRC } = require('./kit/diag');
+const { ECU } = require('./kit/ecus');
 const C = require('./catalog_g05');
 const { MockUdsProvider } = require('./mock_uds');
 
@@ -65,6 +66,12 @@ class AirSuspReader {
 
         this.records = {};       // "VDP:D901" -> latest decoded/raw record
         this.probeResults = [];  // latest read-only DID discovery run
+        this.discoveredEcus = []; // from functional 22 F1 50 scan
+        this.discoveredDids = []; // positive 0x62 replies from VDP 0x22 scan
+        this.ecuScanning = false;
+        this.didScanning = false;
+        this.didScanCancel = false;
+        this.didScanProgress = { done: 0, total: 0, found: 0 };
         this.lastLatencyMs = null;
         this.lastDtcPollAt = 0;
     }
@@ -212,7 +219,7 @@ class AirSuspReader {
 
     /** Run the safe read-only 0x22 DID discovery probe across VDP and EHC. */
     async runProbe() {
-        if (this.probing) return this.probeResults;
+        if (this.probing || this.ecuScanning || this.didScanning) return this.probeResults;
         this.probing = true;
         try {
             this.probeResults = await C.probeReadOnlyDids((ecu, did) => this.readDid(ecu, did), this.log);
@@ -222,6 +229,105 @@ class AirSuspReader {
             this.probing = false;
         }
         return this.probeResults;
+    }
+
+    /**
+     * Strictly read-only functional ECU discovery (UDS 22 F1 50 to 0xDF).
+     * Lists every responding ECU address and its 6-hex SGBD ID.
+     */
+    async scanEcus() {
+        if (this.ecuScanning || this.didScanning) return this.discoveredEcus;
+        this.ecuScanning = true;
+        try {
+            const list = [];
+            if (this.isMock()) {
+                await sleep(350);
+                [
+                    { addr: 0x10, sgbd: '0F1005' },
+                    { addr: 0x12, sgbd: '0F26E8' },
+                    { addr: 0x18, sgbd: '0F25D0' },
+                    { addr: 0x29, sgbd: '0F2905' },
+                    { addr: 0x60, sgbd: '0F6005' },
+                    { addr: 0x63, sgbd: '0F6305' },
+                    { addr: 0x76, sgbd: '0F1F50' },
+                ].forEach((x) => {
+                    list.push({
+                        addr: x.addr,
+                        hexAddr: '0x' + hex(x.addr, 2),
+                        name: ECU[x.addr] || ('ECU 0x' + hex(x.addr, 2)),
+                        sgbd: x.sgbd,
+                    });
+                });
+            } else if (this.diag && this.diag.available && this.diag.p) {
+                assertReadOnly(0x22, [0xF1, 0x50]);
+                const replies = await this.diag.functional(0x22, [0xF1, 0x50], { idleMs: 2500, maxMs: 10000 });
+                replies.forEach((u, addr) => {
+                    const sgbd = (u && u[0] === 0x62 && u[1] === 0xF1 && u[2] === 0x50 && u.length >= 6)
+                        ? hex(((u[3] << 16) | (u[4] << 8) | u[5]) >>> 0, 6)
+                        : (u && u[0] === 0x7F ? ('NRC ' + hex(u[2] || 0, 2)) : '');
+                    list.push({
+                        addr,
+                        hexAddr: '0x' + hex(addr, 2),
+                        name: ECU[addr] || ('ECU 0x' + hex(addr, 2)),
+                        sgbd,
+                    });
+                });
+                list.sort((a, b) => a.addr - b.addr);
+            }
+            this.discoveredEcus = list;
+            this.log.info('ECU scan (22 F1 50): found ' + list.length + ' units');
+            this.dumpSnapshot(null);
+            return list;
+        } finally {
+            this.ecuScanning = false;
+        }
+    }
+
+    /**
+     * Strictly read-only paced 0x22 DID discovery scan on VDP (0x76).
+     * Records every positive 0x62 response with its payload hex so we can identify
+     * the exact ride-height, active-level, and compressor DIDs on SGBD 0F1F50.
+     */
+    async scanVdpDids() {
+        if (this.didScanning || this.ecuScanning) return this.discoveredDids;
+        this.didScanning = true;
+        this.didScanCancel = false;
+        this.discoveredDids = [];
+        const list = C.VDP_DISCOVERY_DIDS;
+        this.didScanProgress = { done: 0, total: list.length, found: 0 };
+        try {
+            for (let i = 0; i < list.length; i++) {
+                if (this.didScanCancel) break;
+                const did = list[i];
+                const hi = parseInt(did.slice(0, 2), 16);
+                const lo = parseInt(did.slice(2, 4), 16);
+                const { uds, latencyMs } = await this._physicalRead('VDP', 0x22, [hi, lo]);
+                this.didScanProgress.done = i + 1;
+                if (uds && uds[0] === 0x62 && uds[1] === hi && uds[2] === lo) {
+                    const payload = uds.slice(3);
+                    const entry = {
+                        did,
+                        bytes: payload.length,
+                        payloadHex: C.bytesToHex(payload),
+                        latencyMs,
+                        at: Date.now(),
+                    };
+                    this.discoveredDids.push(entry);
+                    this.didScanProgress.found = this.discoveredDids.length;
+                    this.log.info(`VDP 22 ${did} -> ${entry.bytes}B: ${entry.payloadHex}`);
+                }
+                await sleep(30);
+            }
+            this.log.info(`VDP DID scan finished: ${this.discoveredDids.length} positive DIDs out of ${this.didScanProgress.done}`);
+            this.dumpSnapshot(null);
+            return this.discoveredDids;
+        } finally {
+            this.didScanning = false;
+        }
+    }
+
+    cancelScan() {
+        this.didScanCancel = true;
     }
 
     /** All active/stored DTCs merged across VDP & EHC. */
@@ -254,6 +360,8 @@ class AirSuspReader {
             live: this.live,
             records: this.records,
             probeResults: this.probeResults,
+            discoveredEcus: this.discoveredEcus,
+            discoveredDids: this.discoveredDids,
         };
         try {
             try { fs.mkdirSync(this.ctx.dataDir); } catch (mkErr) { if (mkErr.code !== 'EEXIST') throw mkErr; }
@@ -275,7 +383,7 @@ class AirSuspReader {
         let didId = false;
         while (this.running) {
             if (!this.visible) { await sleep(300); continue; }
-            if (this.probing) { await sleep(200); continue; }
+            if (this.probing || this.ecuScanning || this.didScanning) { await sleep(200); continue; }
 
             const mock = this.isMock();
             if (!mock && (!this.diag || !this.diag.available || !this.diag.p)) {

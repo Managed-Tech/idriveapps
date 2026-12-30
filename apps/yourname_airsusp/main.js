@@ -47,6 +47,7 @@ mgu.run({
 
         let page = 0;
         let selectedPreset = 3; // Normal
+        let diagView = 0;       // 0 = Raw DIDs, 1 = ECUs (22 F1 50), 2 = VDP DIDs (0x22)
         let ex = 0;
         let dumpStatus = '';
 
@@ -426,37 +427,96 @@ mgu.run({
                     () => { reader.mock.toggleSampleDtc(); reader.readDtcs('VDP'); reader.readDtcs('EHC'); }, { key: 'simDtc' });
             }
 
-            // Bottom-right: Raw DID Responses & Snapshot Dump
-            G.panel(cv, t, 664, 212, 912, 300, 'Raw UDS Responses & Snapshot');
-            const keys = Object.keys(reader.records).slice(0, 5);
-            if (!keys.length) {
-                cv.text('No UDS responses recorded yet', 1120, 340 + ex / 2, 22, t.dim, { align: 'center' });
-            } else {
-                keys.forEach((k, i) => {
-                    const r = reader.records[k];
-                    const y = 274 + i * 36;
-                    const tag = r.verified ? '' : '*';
-                    cv.text(r.ecu + ' ' + r.did + tag, 684, y, 19, BLUE, { font: 'num' });
-                    const val = r.ok ? (r.summary || r.rawHex) : (r.error || 'ERR');
-                    const clipped = val.length > 42 ? val.slice(0, 39) + '...' : val;
-                    cv.text(clipped, 820, y, 18, r.ok ? t.text : AMBER);
-                    cv.text(isNum(r.latencyMs) ? r.latencyMs + 'ms' : '--', 1556, y, 18, t.dim, { align: 'right', font: 'num' });
+            // Bottom-right: Raw UDS Responses & Read-Only Discovery
+            const panelTitles = ['Raw UDS Responses & Snapshot', 'Discovered ECUs (22 F1 50)', 'VDP 0x76 Positive DIDs (0x22)'];
+            G.panel(cv, t, 664, 212, 912, 300, panelTitles[diagView]);
+
+            // View switcher pills along top-right of bottom-right panel
+            if (cv.own) {
+                ['Raw', 'ECUs', 'DIDs'].forEach((lbl, idx) => {
+                    G.button(cv, t, 1272 + idx * 96, 224, 88, 34, lbl, () => { diagView = idx; }, {
+                        key: 'dv:' + idx,
+                        primary: diagView === idx,
+                    });
                 });
             }
 
-            // Bottom action buttons + dump status
+            if (diagView === 0) {
+                const keys = Object.keys(reader.records).slice(0, 5);
+                if (!keys.length) {
+                    cv.text('No UDS responses recorded yet', 1120, 340 + ex / 2, 22, t.dim, { align: 'center' });
+                } else {
+                    keys.forEach((k, i) => {
+                        const r = reader.records[k];
+                        const y = 282 + i * 34;
+                        const tag = r.verified ? '' : '*';
+                        cv.text(r.ecu + ' ' + r.did + tag, 684, y, 19, BLUE, { font: 'num' });
+                        const val = r.ok ? (r.summary || r.rawHex) : (r.error || 'ERR');
+                        const clipped = val.length > 42 ? val.slice(0, 39) + '...' : val;
+                        cv.text(clipped, 820, y, 18, r.ok ? t.text : AMBER);
+                        cv.text(isNum(r.latencyMs) ? r.latencyMs + 'ms' : '--', 1556, y, 18, t.dim, { align: 'right', font: 'num' });
+                    });
+                }
+            } else if (diagView === 1) {
+                if (reader.ecuScanning) {
+                    cv.text('Scanning all ECUs via 22 F1 50...', 1120, 348 + ex / 2, 23, AMBER, { align: 'center' });
+                } else if (!reader.discoveredEcus.length) {
+                    cv.text('Tap "Scan ECUs" to list all responding modules', 1120, 348 + ex / 2, 21, t.dim, { align: 'center' });
+                } else {
+                    // 2 columns x 5 rows = up to 10 ECUs shown on screen (full list saved in snapshot)
+                    reader.discoveredEcus.slice(0, 10).forEach((e, i) => {
+                        const col = i < 5 ? 0 : 1;
+                        const row = i % 5;
+                        const exX = 684 + col * 442;
+                        const ey = 282 + row * 34;
+                        const isVdp = e.addr === 0x76;
+                        cv.text(e.hexAddr, exX, ey, 18, isVdp ? GREEN : BLUE, { font: 'num' });
+                        const nm = e.name.length > 16 ? e.name.slice(0, 15) + '.' : e.name;
+                        cv.text(nm, exX + 62, ey, 18, isVdp ? GREEN : t.text);
+                        cv.text(e.sgbd || '--', exX + 416, ey, 18, isVdp ? GREEN : t.dim, { align: 'right', font: 'num' });
+                    });
+                }
+            } else {
+                const pr = reader.didScanProgress;
+                if (reader.didScanning && !reader.discoveredDids.length) {
+                    cv.text('Scanning VDP 0x76: ' + pr.done + ' / ' + pr.total + ' (found ' + pr.found + ')...', 1120, 348 + ex / 2, 22, AMBER, { align: 'center' });
+                } else if (!reader.discoveredDids.length) {
+                    cv.text('Tap "Scan VDP DIDs" to discover live 0x22 DIDs on 0x76', 1120, 348 + ex / 2, 21, t.dim, { align: 'center' });
+                } else {
+                    const shown = reader.discoveredDids.slice(-5);
+                    shown.forEach((d, i) => {
+                        const y = 282 + i * 34;
+                        cv.text(d.did + ' (' + d.bytes + 'B)', 684, y, 18, GREEN, { font: 'num' });
+                        const hx = d.payloadHex.length > 42 ? d.payloadHex.slice(0, 39) + '...' : d.payloadHex;
+                        cv.text(hx, 818, y, 17, t.text, { font: 'num' });
+                        cv.text(d.latencyMs + 'ms', 1556, y, 17, t.dim, { align: 'right', font: 'num' });
+                    });
+                }
+            }
+
+            // Bottom action buttons + scan/dump status
             const by = 462 + ex;
             if (cv.own) {
-                G.button(cv, t, 684, by, 220, 38, reader.probing ? 'Probing...' : 'Run Read-Only Probe',
-                    () => { reader.runProbe(); }, { key: 'runProbe', busy: reader.probing });
-                G.button(cv, t, 918, by, 236, 38, 'Dump Snapshot JSON',
+                G.button(cv, t, 684, by, 166, 38, reader.ecuScanning ? 'Scanning...' : 'Scan ECUs',
+                    () => { diagView = 1; reader.scanEcus(); }, { key: 'scanEcus', busy: reader.ecuScanning || reader.didScanning });
+                if (reader.didScanning) {
+                    G.button(cv, t, 862, by, 186, 38, 'Stop (' + reader.didScanProgress.done + '/' + reader.didScanProgress.total + ')',
+                        () => { reader.cancelScan(); }, { key: 'stopScan', color: AMBER, primary: true });
+                } else {
+                    G.button(cv, t, 862, by, 186, 38, 'Scan VDP DIDs',
+                        () => { diagView = 2; reader.scanVdpDids(); }, { key: 'scanDids', busy: reader.ecuScanning });
+                }
+                G.button(cv, t, 1060, by, 190, 38, 'Dump Snapshot',
                     () => {
                         const res = reader.dumpSnapshot(il);
-                        dumpStatus = res.ok ? 'Saved data/airsusp-snapshot.json' : ('Error: ' + res.error);
+                        dumpStatus = res.ok ? 'Saved snapshot' : ('Error: ' + res.error);
                     }, { key: 'dumpSnap', primary: true });
             }
-            const note = dumpStatus || (reader.lastDumpAt ? 'Last dump: ' + ageText(reader.lastDumpAt) : '* = UNVERIFIED G05 DID');
-            cv.text(note, 1556, by + 26, 18, dumpStatus ? GREEN : t.dim, { align: 'right' });
+            const pr = reader.didScanProgress;
+            const note = reader.didScanning
+                ? ('Found ' + pr.found + ' DIDs (' + pr.done + '/' + pr.total + ')')
+                : (dumpStatus || (reader.discoveredDids.length ? reader.discoveredDids.length + ' VDP DIDs found' : (reader.discoveredEcus.length ? reader.discoveredEcus.length + ' ECUs found' : '* = UNVERIFIED DID')));
+            cv.text(note, 1556, by + 26, 18, (reader.didScanning || dumpStatus) ? GREEN : t.dim, { align: 'right' });
         }
 
         /* ---------- Main 60 fps Render Loop ---------- */
