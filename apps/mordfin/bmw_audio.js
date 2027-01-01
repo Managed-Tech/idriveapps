@@ -1062,7 +1062,7 @@ class BmwAudioPlayer {
                     port: parsed.port || (isHttps ? 443 : 80),
                     path: parsed.path || '/',
                     method: 'GET',
-                    headers: { 'User-Agent': 'Mordfin/1.4.1 (BMW MGU)' },
+                    headers: { 'User-Agent': 'Mordfin/1.0.0 (BMW MGU)' },
                     timeout: 30000,
                 };
                 if (isHttps && this.allowInsecureTls) reqOpts.rejectUnauthorized = false;

@@ -20,7 +20,7 @@ const { normalizeServerUrl } = require('./config');
 const { MguUplink } = require('./uplink');
 
 const CLIENT_NAME = 'Mordfin';
-const CLIENT_VERSION = '1.1.0';
+const CLIENT_VERSION = '1.0.0';
 const DEVICE_NAME = 'BMW MGU';
 const TICKS_PER_SEC = 10000000;
 

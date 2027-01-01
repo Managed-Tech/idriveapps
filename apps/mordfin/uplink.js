@@ -394,7 +394,7 @@ class StreamBridge {
         try { parsed = urlMod.parse(targetUrl); } catch (e) { clientRes.writeHead(400); clientRes.end(); return; }
         const isHttps = parsed.protocol === 'https:';
         const mod = isHttps ? https : http;
-        const headers = { 'User-Agent': 'Mordfin/1.0.1 (BMW MGU)' };
+        const headers = { 'User-Agent': 'Mordfin/1.0.0 (BMW MGU)' };
         if (clientReq.headers.range) headers.Range = clientReq.headers.range;
 
         const reqOpts = {
